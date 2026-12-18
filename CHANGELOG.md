@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-18
+
+### Fixed
+
+- A failed `termux-reload-settings` call keeps the previous status message
+  and appends the manual-refresh hint instead of replacing it.
+
 ## [1.4.2] - 2026-12-18
 
 ### Changed
@@ -159,7 +166,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - MIT licence.
 
-[Unreleased]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.2...HEAD
+[Unreleased]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.3...HEAD
+[1.4.3]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/GeneralKaos666/termux-settings/compare/v1.3.1...v1.4.0
