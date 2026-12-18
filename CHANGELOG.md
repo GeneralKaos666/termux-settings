@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-18
+
+### Changed
+
+- TUI filesystem, theme, font and download work runs on bounded worker tasks
+  with job ownership, cancellation and typed results.
+- Plain `q` no longer quits while typing in a filter, prompt or editor;
+  `Ctrl+A` moves to line start and Save As uses `Ctrl+Shift+S`.
+- The event loop wakes on input and worker messages and redraws only on state
+  changes.
+
+### Fixed
+
+- Prompt dialogs no longer overlap their field with buttons, dialogs keep the
+  screen visible behind them, and wide-character text wraps and truncates by
+  display width.
+- Font rescans preserve the active filter and selected font; restore failures
+  are surfaced; stale worker results are dropped.
+- Render is read-only, narrow-screen forms keep focus visible, lists are
+  virtualized, and partial terminal setup rolls back cleanly on error.
+
 ## [1.4.1] - 2026-11-18
 
 ### Fixed
@@ -138,7 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - MIT licence.
 
-[Unreleased]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/GeneralKaos666/termux-settings/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/GeneralKaos666/termux-settings/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/GeneralKaos666/termux-settings/compare/v1.3.0...v1.3.1

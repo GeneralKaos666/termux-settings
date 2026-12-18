@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "termux-settings"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "crossterm",
  "proptest",
