@@ -10,6 +10,7 @@ use std::time::Instant;
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 
 use crate::app::App;
 use crate::error::Result;
@@ -228,23 +229,65 @@ pub fn run(args: Args, paths: &Paths) -> Result<ExitCode> {
     let _guard = terminal::Terminal::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = App::with_glyphs(paths.clone(), glyphs);
+    if let Ok(size) = terminal.size() {
+        app.set_area(Rect::new(0, 0, size.width, size.height));
+    }
 
-    loop {
-        for msg in app.drain() {
-            app.update(msg);
+    let input_tx = app.sender();
+    std::thread::spawn(move || {
+        loop {
+            match event::read() {
+                Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    if input_tx.send(Msg::Key(key)).is_err() {
+                        break;
+                    }
+                }
+                Ok(Event::Resize(width, height)) => {
+                    if input_tx.send(Msg::Resize(width, height)).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = input_tx.send(Msg::InputClosed);
+                    break;
+                }
+            }
         }
-        terminal.draw(|frame| app.render(frame))?;
-        if app.should_quit() {
+    });
+
+    let mut dirty = true;
+    loop {
+        let mut input_closed = false;
+        for msg in app.drain() {
+            if matches!(msg, Msg::InputClosed) {
+                input_closed = true;
+                break;
+            }
+            app.update(msg);
+            dirty = true;
+        }
+        if input_closed || app.should_quit() {
             break;
         }
-        if event::poll(TICK)? {
-            match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => app.update(Msg::Key(key)),
-                Event::Resize(width, height) => app.update(Msg::Resize(width, height)),
-                _ => {}
+        if dirty {
+            terminal.draw(|frame| app.render(frame))?;
+            dirty = false;
+        }
+        let had_status = app.has_status();
+        match app.recv_timeout(TICK) {
+            Ok(Msg::InputClosed) => break,
+            Ok(msg) => {
+                app.update(msg);
+                dirty = true;
             }
-        } else {
-            app.update(Msg::Tick(Instant::now()));
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                app.update(Msg::Tick(Instant::now()));
+                if had_status && !app.has_status() {
+                    dirty = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     Ok(ExitCode::SUCCESS)

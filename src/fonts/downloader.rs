@@ -23,8 +23,18 @@ const MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 /// exceeds the cap the body is not read at all; when the stream grows past the
 /// cap anyway, reading stops at the first chunk that crosses it.
 pub fn read_capped(
+    reader: impl Read,
+    announced_total: Option<u64>,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, String> {
+    read_capped_cancellable(reader, announced_total, || false, on_progress)
+}
+
+/// Like [`read_capped`], stopping between chunks when `cancelled` is true.
+pub fn read_capped_cancellable(
     mut reader: impl Read,
     announced_total: Option<u64>,
+    cancelled: impl Fn() -> bool,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     if announced_total.is_some_and(|total| total > MAX_DOWNLOAD_BYTES) {
@@ -38,6 +48,9 @@ pub fn read_capped(
     let mut received = 0u64;
     let mut buf = [0u8; 8192];
     loop {
+        if cancelled() {
+            return Err("download cancelled".to_owned());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|error| format!("download failed: {error}"))?;
@@ -261,6 +274,15 @@ pub fn sorted_catalog() -> Vec<(String, String)> {
 /// Download `url`, streaming to memory and reporting progress as
 /// `(received, total)` with `total` from `Content-Length` when present.
 pub fn download(url: &str, on_progress: impl FnMut(u64, Option<u64>)) -> Result<Vec<u8>, String> {
+    download_cancellable(url, || false, on_progress)
+}
+
+/// Like [`download`], allowing the caller to cancel between body chunks.
+pub fn download_cancellable(
+    url: &str,
+    cancelled: impl Fn() -> bool,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, String> {
     // Only allow https downloads from trusted hosts (allow http for tests)
     if !url.starts_with("https://github.com/")
         && !url.starts_with("https://raw.githubusercontent.com/")
@@ -271,6 +293,9 @@ pub fn download(url: &str, on_progress: impl FnMut(u64, Option<u64>)) -> Result<
             "download failed: only https downloads from trusted sources are allowed".to_string(),
         );
     }
+    if cancelled() {
+        return Err("download cancelled".to_owned());
+    }
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .build();
@@ -280,7 +305,12 @@ pub fn download(url: &str, on_progress: impl FnMut(u64, Option<u64>)) -> Result<
         .call()
         .map_err(|e| format!("download failed: {e}"))?;
     let total = response.body().content_length();
-    read_capped(response.body_mut().as_reader(), total, on_progress)
+    read_capped_cancellable(
+        response.body_mut().as_reader(),
+        total,
+        cancelled,
+        on_progress,
+    )
 }
 
 /// Validate `bytes` as a font and write them atomically into the library as
@@ -409,6 +439,18 @@ mod tests {
         sorted.sort();
         assert_eq!(names, sorted);
         assert!(!catalog.is_empty());
+    }
+
+    #[test]
+    fn cancellable_read_stops_between_chunks() {
+        let cancelled = std::cell::Cell::new(false);
+        let result = read_capped_cancellable(
+            Cursor::new(b"font".to_vec()),
+            Some(4),
+            || cancelled.get(),
+            |_, _| cancelled.set(true),
+        );
+        assert!(result.unwrap_err().contains("cancelled"));
     }
 
     #[test]

@@ -164,9 +164,10 @@ keys. The common ones:
 | `PageUp` / `PageDown` | jump ten items |
 | `Enter` | activate the focused item or button |
 | `Esc` | go back; quits from the main menu |
-| `q` / `Ctrl+C` / `Ctrl+Q` | quit from anywhere, including dialogs |
+| `q` | quit from browse screens, not while typing in a field or filter |
+| `Ctrl+C` / `Ctrl+Q` | quit from anywhere, including dialogs |
 | `Ctrl+S` | save (editors) |
-| `Ctrl+A` | save as a new theme (Terminal Colors) |
+| `Ctrl+Shift+S` | save as a new theme (Terminal Colors) |
 | `Ctrl+R` | revert unsaved edits (editors) |
 | `r` | reload the theme library (Preset Themes) |
 | `d` | delete the selected theme (Preset Themes; refuses the active one) |

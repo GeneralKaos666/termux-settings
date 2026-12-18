@@ -4,11 +4,16 @@
 //! later task are dead code in an earlier binary.
 #![allow(dead_code)]
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use termux_settings::app::{App, Command};
+use termux_settings::library::{active_theme_path, load_theme_library};
 use termux_settings::paths::Paths;
+use termux_settings::persist::colors_io::read_colors;
+use termux_settings::runtime::{JobResult, TerminalLoadData};
 use termux_settings::screens::Screen;
 use termux_settings::screens::app_theme_editor::AppThemeEditor;
 use termux_settings::screens::preset_picker::PresetPicker;
@@ -25,8 +30,34 @@ pub fn ctrl(code: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(code), KeyModifiers::CONTROL)
 }
 
+/// Drain worker results until every background task has completed.
+pub fn settle(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        for msg in app.drain() {
+            app.update(msg);
+        }
+        if !app.has_pending_tasks() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background tasks"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Drain ready messages without waiting for still-running workers.
+pub fn pump(app: &mut App) {
+    for msg in app.drain() {
+        app.update(msg);
+    }
+}
+
 /// Draw `app` into a `width` x `height` test buffer and return its text.
 pub fn render_text(app: &mut App, width: u16, height: u16) -> String {
+    settle(app);
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.render(frame)).unwrap();
@@ -53,7 +84,9 @@ pub fn column_of(text: &str, needle: &str) -> Option<usize> {
 
 /// Open the preset picker from the main menu.
 pub fn open_picker(app: &mut App) {
+    settle(app);
     app.handle_key(key(KeyCode::Enter));
+    settle(app);
 }
 
 /// Build a picker over a temporary library holding `names`.
@@ -68,7 +101,11 @@ pub fn picker_with(names: &[&str]) -> PresetPicker {
         )
         .unwrap();
     }
-    PresetPicker::new(&Paths::new(root))
+    let paths = Paths::new(root);
+    let mut picker = PresetPicker::new(&paths);
+    let library = load_theme_library(&paths, true);
+    let _ = picker.on_job_result(JobResult::ThemesLoaded(library), &paths);
+    picker
 }
 
 /// The path of the theme the picker currently highlights.
@@ -83,8 +120,10 @@ pub fn picker_theme_path(app: &mut App) -> std::path::PathBuf {
 
 /// Open the terminal colour editor from the Colors tab.
 pub fn open_editor(app: &mut App) {
+    settle(app);
     app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Enter));
+    settle(app);
 }
 
 /// Build an app on the terminal editor over an empty temporary directory.
@@ -103,7 +142,18 @@ pub fn editor_with(contents: &str) -> TerminalEditor {
     let theme = paths.colors_root().join("dark/T.properties");
     std::fs::write(&theme, contents).unwrap();
     std::os::unix::fs::symlink(&theme, paths.colors_properties()).unwrap();
-    TerminalEditor::new(&paths)
+    let mut editor = TerminalEditor::new(&paths);
+    let target = active_theme_path(&paths.colors_properties());
+    let base = read_colors(&theme).unwrap_or_default();
+    let _ = editor.on_job_result(
+        JobResult::TerminalLoaded(TerminalLoadData {
+            target,
+            base,
+            error: None,
+        }),
+        &paths,
+    );
+    editor
 }
 
 /// Focus the first field of the open editor and blank it, so that typed
@@ -152,14 +202,17 @@ pub fn set_field(app: &mut App, index: usize, value: &str) {
 pub fn save_as(app: &mut App, name: &str) {
     app.command(Command::SaveAs);
     app.resolve_dialog(DialogResult::Text(Some(name.to_owned())));
+    settle(app);
 }
 
 /// Open the app theme editor from the main menu.
 pub fn open_app_theme(app: &mut App) {
+    settle(app);
     // Drill-down: go down to App Theme (index 2) and press Enter
     app.handle_key(key(KeyCode::Down)); // Preset -> Terminal
     app.handle_key(key(KeyCode::Down)); // Terminal -> App Theme
     app.handle_key(key(KeyCode::Enter));
+    settle(app);
 }
 
 /// Build an app on the app theme editor over a temporary directory.
@@ -217,10 +270,12 @@ pub fn editor_mut(app: &mut App) -> &mut TerminalEditor {
 
 /// Open the Fonts tab from the main menu.
 pub fn open_fonts(app: &mut App) {
+    settle(app);
     app.handle_key(key(KeyCode::Down)); // Preset -> Terminal
     app.handle_key(key(KeyCode::Down)); // Terminal -> App Theme
     app.handle_key(key(KeyCode::Down)); // App Theme -> Fonts
     app.handle_key(key(KeyCode::Enter));
+    settle(app);
 }
 
 /// A minimal but valid TrueType font (156 bytes) that `ttf_parser` accepts.

@@ -4,6 +4,7 @@ use crossterm::event::KeyCode;
 use std::os::unix::fs::PermissionsExt;
 use support::{
     app_theme_mut, app_theme_with, focus_row, key, open_app_theme, render_text, row_index, set_row,
+    settle,
 };
 use termux_settings::app::{App, Command};
 use termux_settings::paths::Paths;
@@ -55,7 +56,9 @@ fn save_backs_up_and_preserves_unmanaged_lines() {
     let (mut app, paths) = app_theme_with("use-black-ui = true\nextra-keys = [['ESC','-']]\n");
     set_row(&mut app, "use-black-ui", "false");
     app.command(Command::Save);
+    settle(&mut app);
     app.resolve_dialog(DialogResult::Confirmed(true));
+    settle(&mut app);
     let out = std::fs::read_to_string(paths.termux_properties()).unwrap();
     assert!(out.contains("use-black-ui = false"));
     assert!(out.contains("extra-keys = [['ESC','-']]"));

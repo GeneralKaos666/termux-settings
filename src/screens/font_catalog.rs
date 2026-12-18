@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
@@ -11,10 +11,10 @@ use crate::app::Command;
 use crate::chrome;
 use crate::fonts::downloader;
 use crate::paths::Paths;
-use crate::runtime::Msg;
+use crate::runtime::{JobResult, Task};
 use crate::screens::ScreenAction;
 use crate::ui::dialog::DialogResult;
-use crate::ui::focus::{Move, list_move};
+use crate::ui::focus::{ListFocus, Move, list_move, list_window};
 use crate::ui::input::Field;
 use crate::ui::{Ui, pane};
 
@@ -23,7 +23,7 @@ pub struct FontCatalog {
     entries: Vec<(String, String)>,
     visible: Vec<usize>,
     filter: Field,
-    show_filter: bool,
+    focus: ListFocus,
     state: ListState,
     progress: Option<(String, u64, Option<u64>)>,
     downloading: bool,
@@ -41,7 +41,7 @@ impl FontCatalog {
             entries,
             visible,
             filter: Field::new(""),
-            show_filter: false,
+            focus: ListFocus::List,
             state,
             progress: None,
             downloading: false,
@@ -50,27 +50,40 @@ impl FontCatalog {
 
     fn apply_filter(&mut self, needle: &str) {
         let needle = needle.to_lowercase();
+        let previous = self
+            .state
+            .selected()
+            .and_then(|row| self.visible.get(row))
+            .and_then(|&index| self.entries.get(index))
+            .map(|(name, _)| name.clone());
         self.visible = (0..self.entries.len())
             .filter(|&i| self.entries[i].0.to_lowercase().contains(&needle))
             .collect();
-        if let Some(selected) = self.state.selected()
-            && selected >= self.visible.len()
-        {
-            self.state.select((!self.visible.is_empty()).then_some(0));
-        }
+        let keep = previous.and_then(|name| {
+            self.visible.iter().position(|&index| {
+                self.entries
+                    .get(index)
+                    .is_some_and(|(item, _)| *item == name)
+            })
+        });
+        self.state = if self.visible.is_empty() {
+            ListState::default()
+        } else {
+            ListState::default().with_selected(Some(keep.unwrap_or(0)))
+        };
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent, _paths: &Paths) -> ScreenAction {
-        if self.show_filter {
+    pub fn handle_key(&mut self, key: KeyEvent, paths: &Paths) -> ScreenAction {
+        if self.focus == ListFocus::Filter {
             match key.code {
                 KeyCode::Esc => {
-                    self.show_filter = false;
+                    self.focus = ListFocus::List;
                     self.filter.set_value("");
                     self.apply_filter("");
                     return ScreenAction::None;
                 }
                 KeyCode::Enter => {
-                    self.show_filter = false;
+                    self.focus = ListFocus::List;
                     return ScreenAction::None;
                 }
                 _ => {
@@ -83,9 +96,10 @@ impl FontCatalog {
             }
         }
         match key.code {
+            KeyCode::Char('q') => ScreenAction::Quit,
             KeyCode::Esc => ScreenAction::Pop,
             KeyCode::Char('/') => {
-                self.show_filter = true;
+                self.focus = ListFocus::Filter;
                 ScreenAction::None
             }
             KeyCode::Enter => {
@@ -97,10 +111,11 @@ impl FontCatalog {
                     && let Some((name, url)) = self.entries.get(index)
                 {
                     self.downloading = true;
-                    return ScreenAction::SpawnDownload {
+                    return ScreenAction::Job(Task::Download {
+                        paths: paths.clone(),
                         name: name.clone(),
                         url: url.clone(),
-                    };
+                    });
                 }
                 ScreenAction::None
             }
@@ -122,22 +137,22 @@ impl FontCatalog {
         }
     }
 
-    pub fn on_msg(&mut self, msg: &Msg, _paths: &Paths) -> ScreenAction {
-        match msg {
-            Msg::DownloadProgress {
+    pub fn on_job_result(&mut self, result: JobResult, _paths: &Paths) -> ScreenAction {
+        match result {
+            JobResult::DownloadProgress {
                 name,
                 received,
                 total,
             } => {
-                self.progress = Some((name.clone(), *received, *total));
+                self.progress = Some((name, received, total));
                 ScreenAction::None
             }
-            Msg::Downloaded(Ok(_)) => {
+            JobResult::Downloaded(Ok(_)) => {
                 self.progress = None;
                 self.downloading = false;
                 ScreenAction::status("Font downloaded to the library")
             }
-            Msg::Downloaded(Err(error)) => {
+            JobResult::Downloaded(Err(error)) => {
                 self.progress = None;
                 self.downloading = false;
                 ScreenAction::status(&format!("Download failed: {error}"))
@@ -159,7 +174,7 @@ impl FontCatalog {
     }
 
     pub fn help(&self) -> Vec<(&'static str, &'static str)> {
-        if self.show_filter {
+        if self.focus == ListFocus::Filter {
             vec![("type", "filter"), ("Enter", "done"), ("Esc", "clear")]
         } else {
             vec![
@@ -193,10 +208,11 @@ impl FontCatalog {
         let [filter_area, list_rows] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
 
-        let filter_style = if self.show_filter {
+        let filter_style = if self.focus == ListFocus::Filter {
             Style::default()
                 .bg(ui.palette.boost)
                 .fg(ui.palette.foreground)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(ui.palette.muted)
         };
@@ -205,14 +221,21 @@ impl FontCatalog {
         } else {
             self.filter.value().to_owned()
         };
+        let filter_text = if self.focus == ListFocus::Filter {
+            format!("{} {filter_text}", ui.glyphs.marker())
+        } else {
+            filter_text
+        };
         frame.render_widget(Paragraph::new(filter_text).style(filter_style), filter_area);
 
+        let viewport = list_rows.height as usize;
+        let (start, end) = list_window(&self.state, self.visible.len(), viewport);
         let items: Vec<ListItem> = if self.visible.is_empty() {
             vec![ListItem::new(
                 Line::from("No matches.").style(Style::default().fg(ui.palette.muted)),
             )]
         } else {
-            self.visible
+            self.visible[start..end]
                 .iter()
                 .filter_map(|&index| self.entries.get(index))
                 .map(|(name, _)| ListItem::new(Line::from(name.as_str())))
@@ -223,11 +246,16 @@ impl FontCatalog {
             .highlight_style(
                 Style::default()
                     .bg(chrome::accent(ui.palette.dark))
-                    .fg(Color::White)
+                    .fg(ui.palette.accent_foreground)
                     .add_modifier(Modifier::BOLD),
             )
             .style(Style::default().bg(ui.palette.surface));
-        let mut list_state = self.state;
+        let selected = self
+            .state
+            .selected()
+            .map(|row| row.saturating_sub(start))
+            .filter(|row| *row < end.saturating_sub(start));
+        let mut list_state = ListState::default().with_selected(selected);
         frame.render_stateful_widget(list, list_rows, &mut list_state);
 
         let footer = match &self.progress {
@@ -269,17 +297,17 @@ mod tests {
 
         assert!(matches!(
             catalog.handle_key(enter(), &paths),
-            ScreenAction::SpawnDownload { .. }
+            ScreenAction::Job(Task::Download { .. })
         ));
         assert!(!matches!(
             catalog.handle_key(enter(), &paths),
-            ScreenAction::SpawnDownload { .. }
+            ScreenAction::Job(Task::Download { .. })
         ));
 
-        let _ = catalog.on_msg(&Msg::Downloaded(Ok(PathBuf::new())), &paths);
+        let _ = catalog.on_job_result(JobResult::Downloaded(Ok(PathBuf::new())), &paths);
         assert!(matches!(
             catalog.handle_key(enter(), &paths),
-            ScreenAction::SpawnDownload { .. }
+            ScreenAction::Job(Task::Download { .. })
         ));
     }
 }

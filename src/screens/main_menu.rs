@@ -3,14 +3,14 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, HorizontalAlignment, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::chrome;
-use crate::library::{active_colors, active_theme_path};
 use crate::model::colors::TerminalColors;
 use crate::paths::Paths;
+use crate::runtime::{JobResult, Task};
 use crate::screens::{ScreenAction, ScreenKind};
 use crate::ui::dialog::DialogResult;
 use crate::ui::focus::{Move, list_move};
@@ -40,26 +40,46 @@ pub struct MainMenu {
 }
 
 impl MainMenu {
-    /// Build the menu for the given paths.
-    pub fn new(paths: &Paths) -> Self {
+    /// Build the menu with defaults; the active theme loads on open.
+    pub fn new(_paths: &Paths) -> Self {
         Self {
             list: ListState::default().with_selected(Some(0)),
-            colors: active_colors(paths),
-            active_label: active_name(paths),
+            colors: TerminalColors::default(),
+            active_label: "loading…".to_owned(),
         }
     }
 
+    /// Ask a worker to read the active theme and its label.
+    pub fn opened(&mut self, paths: &Paths) -> ScreenAction {
+        ScreenAction::Job(Task::LoadMainMenu {
+            paths: paths.clone(),
+        })
+    }
+
     /// Re-read the active theme after a change made on another screen.
-    pub fn reload(&mut self, paths: &Paths) {
-        self.colors = active_colors(paths);
-        self.active_label = active_name(paths);
+    pub fn reload(&mut self, paths: &Paths) -> ScreenAction {
+        ScreenAction::Job(Task::LoadMainMenu {
+            paths: paths.clone(),
+        })
+    }
+
+    /// Apply the loaded active-theme colours and label.
+    pub fn on_job_result(&mut self, result: JobResult, _paths: &Paths) -> ScreenAction {
+        match result {
+            JobResult::MainMenuLoaded(data) => {
+                self.colors = data.colors;
+                self.active_label = data.active_label;
+                ScreenAction::applied(self.colors.clone(), "")
+            }
+            _ => ScreenAction::None,
+        }
     }
 
     /// Handle a key press, returning the action the app should apply.
     pub fn handle_key(&mut self, key: KeyEvent, _paths: &Paths) -> ScreenAction {
         let len = ITEMS.len();
         match key.code {
-            KeyCode::Esc => ScreenAction::Quit,
+            KeyCode::Esc | KeyCode::Char('q') => ScreenAction::Quit,
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
                 list_move(&mut self.list, len, Move::Up, len);
                 ScreenAction::None
@@ -165,25 +185,11 @@ impl MainMenu {
             .highlight_style(
                 Style::default()
                     .bg(chrome::accent(ui.palette.dark))
-                    .fg(Color::White)
+                    .fg(ui.palette.accent_foreground)
                     .add_modifier(Modifier::BOLD),
             );
         let mut list_state = self.list;
         frame.render_stateful_widget(list, menu_rect, &mut list_state);
-    }
-}
-
-/// The active theme's library-relative name, or `default`.
-fn active_name(paths: &Paths) -> String {
-    let Some(path) = active_theme_path(&paths.colors_properties()) else {
-        return "default".to_owned();
-    };
-    match path.strip_prefix(paths.colors_root()) {
-        Ok(relative) => relative.with_extension("").to_string_lossy().into_owned(),
-        Err(_) => path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string()),
     }
 }
 

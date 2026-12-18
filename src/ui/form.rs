@@ -2,9 +2,10 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::chrome;
 use crate::model::colors::Rgb;
@@ -24,11 +25,12 @@ pub fn section_rule(frame: &mut Frame, area: Rect, title: &str, ui: &Ui) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let used = (title.chars().count() as u16 + 1).min(area.width);
+    let label = title.to_uppercase();
+    let used = (label.width() as u16).saturating_add(1).min(area.width);
     let [title_area, rule_area] =
         Layout::horizontal([Constraint::Length(used), Constraint::Min(0)]).areas(area);
     frame.render_widget(
-        Paragraph::new(title.to_uppercase()).style(
+        Paragraph::new(label).style(
             Style::default()
                 .fg(ui.palette.secondary)
                 .add_modifier(Modifier::BOLD),
@@ -67,14 +69,25 @@ pub fn field_row(
     let label_width = LABEL_WIDTH.min(area.width);
     let [label_area, rest] =
         Layout::horizontal([Constraint::Length(label_width), Constraint::Min(0)]).areas(area);
-    let label_style = if focused {
+    let color = Rgb::parse(field.value());
+    let invalid = !field.value().trim().is_empty() && color.is_none();
+    let label_text = if invalid {
+        format!("! {label}")
+    } else {
+        label.to_owned()
+    };
+    let label_style = if invalid {
+        Style::default()
+            .fg(ui.palette.error)
+            .add_modifier(Modifier::BOLD)
+    } else if focused {
         Style::default()
             .fg(ui.palette.primary)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(ui.palette.foreground)
     };
-    let label = truncate(label, label_width as usize, ui.glyphs);
+    let label = truncate(&label_text, label_width as usize, ui.glyphs);
     frame.render_widget(Paragraph::new(label).style(label_style), label_area);
     if rest.width == 0 {
         return;
@@ -83,7 +96,6 @@ pub fn field_row(
     let chip_width = (SWATCH_WIDTH + 1).min(rest.width);
     let [chip_area, input_area] =
         Layout::horizontal([Constraint::Length(chip_width), Constraint::Min(0)]).areas(rest);
-    let color = Rgb::parse(field.value());
     let chip = match color {
         Some(color) => Line::from(vec![swatch(color, SWATCH_WIDTH as usize), Span::raw(" ")]),
         None => Line::from(Span::raw(" ".repeat(chip_width as usize))),
@@ -93,13 +105,16 @@ pub fn field_row(
         return;
     }
 
-    let invalid = !field.value().trim().is_empty() && color.is_none();
     let style = if invalid {
-        Style::default().fg(ui.palette.error).bg(ui.palette.boost)
+        Style::default()
+            .fg(ui.palette.error)
+            .bg(ui.palette.boost)
+            .add_modifier(Modifier::BOLD)
     } else if focused {
         Style::default()
-            .fg(Color::White)
+            .fg(ui.palette.accent_foreground)
             .bg(chrome::accent(ui.palette.dark))
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
             .fg(ui.palette.foreground)
@@ -113,17 +128,38 @@ pub fn field_row(
     );
 }
 
-/// Truncate `text` to at most `width` cells, adding an ellipsis when it is cut.
+/// Truncate `text` to at most `width` display cells, adding an ellipsis when
+/// it is cut.
 fn truncate(text: &str, width: usize, glyphs: Glyphs) -> String {
-    if text.chars().count() <= width {
+    if text.width() <= width {
         return text.to_owned();
     }
     let ellipsis = glyphs.ellipsis();
-    let ellipsis_width = ellipsis.chars().count();
+    let ellipsis_width = ellipsis.width();
     if width <= ellipsis_width {
-        return ellipsis.chars().take(width).collect();
+        let mut out = String::new();
+        let mut used = 0;
+        for character in ellipsis.chars() {
+            let char_width = character.width().unwrap_or(0);
+            if used + char_width > width {
+                break;
+            }
+            out.push(character);
+            used += char_width;
+        }
+        return out;
     }
-    let mut out: String = text.chars().take(width - ellipsis_width).collect();
+    let limit = width - ellipsis_width;
+    let mut out = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let char_width = character.width().unwrap_or(0);
+        if used + char_width > limit {
+            break;
+        }
+        out.push(character);
+        used += char_width;
+    }
     out.push_str(ellipsis);
     out
 }
@@ -140,5 +176,11 @@ mod tests {
     #[test]
     fn truncate_uses_ascii_ellipsis_in_ascii_mode() {
         assert_eq!(truncate("abcdef", 5, Glyphs::new(true)), "ab...");
+    }
+
+    #[test]
+    fn truncate_respects_wide_characters() {
+        let out = truncate("界界界", 4, Glyphs::new(true));
+        assert!(out.width() <= 4, "truncated width exceeds limit: {out:?}");
     }
 }

@@ -1,6 +1,6 @@
 mod support;
 
-use support::{key, open_picker, picker_theme_path, picker_with, render_text};
+use support::{key, open_picker, picker_theme_path, picker_with, render_text, settle};
 use termux_settings::app::App;
 use termux_settings::paths::Paths;
 use termux_settings::screens::preset_picker::load_themes;
@@ -122,6 +122,7 @@ fn enter_links_colors_properties_to_the_theme() {
     let mut app = App::new(paths.clone());
     open_picker(&mut app);
     app.handle_key(key(crossterm::event::KeyCode::Enter));
+    settle(&mut app);
     let link = paths.colors_properties();
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     assert!(render_text(&mut app, 100, 30).contains("Saved"));
@@ -134,11 +135,13 @@ fn apply_failure_reports_and_keeps_the_old_link() {
     let mut app = App::new(paths.clone());
     open_picker(&mut app);
     app.handle_key(key(crossterm::event::KeyCode::Enter));
+    settle(&mut app);
     let applied = std::fs::canonicalize(paths.colors_properties()).unwrap();
 
     let theme = picker_theme_path(&mut app);
     std::fs::remove_file(theme).unwrap();
     app.handle_key(key(crossterm::event::KeyCode::Enter));
+    settle(&mut app);
 
     assert!(render_text(&mut app, 100, 30).contains("not found"));
     // The theme file is gone, so the link is dangling and `canonicalize` would
@@ -188,6 +191,7 @@ fn deleting_a_theme_asks_first_and_removes_it() {
     assert!(theme.exists(), "nothing is removed before the answer");
 
     app.resolve_dialog(DialogResult::Confirmed(true));
+    settle(&mut app);
     assert!(!theme.exists(), "the confirmed theme is gone");
 }
 
@@ -236,6 +240,7 @@ fn renaming_moves_the_theme_and_keeps_its_content() {
     app.handle_key(key(crossterm::event::KeyCode::Char('R')));
     assert!(app.dialog().is_some(), "rename asks for a name");
     app.resolve_dialog(DialogResult::Text(Some("New".to_owned())));
+    settle(&mut app);
 
     let renamed = paths.colors_root().join("New.properties");
     assert!(!theme.exists());
@@ -258,6 +263,7 @@ fn renaming_the_active_theme_retargets_the_link() {
     open_picker(&mut app);
     app.handle_key(key(crossterm::event::KeyCode::Char('R')));
     app.resolve_dialog(DialogResult::Text(Some("New".to_owned())));
+    settle(&mut app);
 
     assert_eq!(
         std::fs::canonicalize(paths.colors_properties()).unwrap(),
@@ -295,6 +301,7 @@ fn deleting_the_last_theme_does_not_reseed_builtins() {
     open_picker(&mut app);
     app.handle_key(key(crossterm::event::KeyCode::Char('d')));
     app.resolve_dialog(DialogResult::Confirmed(true));
+    settle(&mut app);
 
     assert!(!theme.exists());
     assert!(!paths.colors_root().join("builtin").exists());

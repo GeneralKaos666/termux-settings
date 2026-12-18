@@ -1,6 +1,6 @@
 mod support;
 
-use support::{editor_with_active, editor_with_colors, render_text, save_as, set_field};
+use support::{editor_with_active, editor_with_colors, render_text, save_as, set_field, settle};
 use termux_settings::app::Command;
 use termux_settings::screens::terminal_editor::sanitize_name;
 use termux_settings::ui::dialog::{Dialog, DialogResult};
@@ -20,8 +20,10 @@ fn save_backs_up_then_writes_through_the_link() {
     let (mut app, paths) = editor_with_active("#000000");
     set_field(&mut app, 0, "112233");
     app.command(Command::Save);
+    settle(&mut app);
     assert!(app.dialog().is_some());
     app.resolve_dialog(DialogResult::Confirmed(true));
+    settle(&mut app);
     assert_eq!(paths.backups_dir().read_dir().unwrap().count(), 1);
     assert!(
         std::fs::read_to_string(paths.colors_root().join("dark/T.properties"))
@@ -36,6 +38,7 @@ fn save_without_an_active_theme_asks_for_a_name() {
     app.command(Command::Save);
     assert!(matches!(app.dialog(), Some(Dialog::Prompt { .. })));
     app.resolve_dialog(DialogResult::Text(Some("neon theme".into())));
+    settle(&mut app);
     assert!(
         paths
             .colors_root()

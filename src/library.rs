@@ -1,5 +1,6 @@
 //! Scan the theme library and activate themes by symlink.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -111,6 +112,67 @@ pub fn scan_themes(root: &Path) -> Vec<ThemeRef> {
         )
     });
     themes
+}
+
+/// The theme library plus the precomputed colours and canonical paths screens
+/// need for previews and active-theme checks.
+#[derive(Clone, Debug)]
+pub struct ThemeLibraryData {
+    pub themes: Vec<ThemeRef>,
+    pub cache: HashMap<PathBuf, TerminalColors>,
+    pub canon: HashMap<PathBuf, PathBuf>,
+    pub active: Option<PathBuf>,
+}
+
+/// Scan the library, seeding the built-in themes when it is empty.
+pub fn load_themes(paths: &Paths) -> Vec<ThemeRef> {
+    let root = paths.colors_root();
+    let mut themes = scan_themes(&root);
+    if themes.is_empty() {
+        let _ = crate::presets::materialize(&root.join("builtin"));
+        themes = scan_themes(&root);
+    }
+    themes
+}
+
+/// Read every theme's colours and canonical path once, off the draw and input
+/// threads, so rendering never touches the filesystem.
+pub fn load_theme_library(paths: &Paths, seed: bool) -> ThemeLibraryData {
+    let themes = if seed {
+        load_themes(paths)
+    } else {
+        scan_themes(&paths.colors_root())
+    };
+    let mut cache = HashMap::new();
+    let mut canon = HashMap::new();
+    for theme in &themes {
+        cache
+            .entry(theme.path.clone())
+            .or_insert_with(|| read_colors(&theme.path).unwrap_or_default());
+        canon.entry(theme.path.clone()).or_insert_with(|| {
+            std::fs::canonicalize(&theme.path).unwrap_or_else(|_| theme.path.clone())
+        });
+    }
+    ThemeLibraryData {
+        themes,
+        cache,
+        canon,
+        active: active_theme_path(&paths.colors_properties()),
+    }
+}
+
+/// The active theme's library-relative name, or `default`.
+pub fn active_theme_name(paths: &Paths) -> String {
+    let Some(path) = active_theme_path(&paths.colors_properties()) else {
+        return "default".to_owned();
+    };
+    match path.strip_prefix(paths.colors_root()) {
+        Ok(relative) => relative.with_extension("").to_string_lossy().into_owned(),
+        Err(_) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+    }
 }
 
 /// Returns the real theme file `colors_properties` resolves to, if it is a

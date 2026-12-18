@@ -2,6 +2,35 @@
 
 use ratatui::widgets::ListState;
 
+/// Which control owns the keyboard in a list with an inline filter.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ListFocus {
+    List,
+    Filter,
+}
+
+/// A half-open range of list rows to draw for `state` in a viewport of
+/// `viewport` rows.
+///
+/// The selected row is kept visible, and an empty list or zero-height viewport
+/// yields an empty range.
+pub fn list_window(state: &ListState, len: usize, viewport: usize) -> (usize, usize) {
+    if len == 0 || viewport == 0 {
+        return (0, 0);
+    }
+    let mut offset = state.offset().min(len.saturating_sub(1));
+    if let Some(selected) = state.selected() {
+        let selected = selected.min(len - 1);
+        if selected < offset {
+            offset = selected;
+        } else if selected >= offset + viewport {
+            offset = selected + 1 - viewport;
+        }
+    }
+    offset = offset.min(len.saturating_sub(viewport));
+    (offset, (offset + viewport).min(len))
+}
+
 /// A list movement request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Move {
@@ -69,5 +98,15 @@ mod tests {
         state.select(Some(2));
         list_move(&mut state, 0, Move::Down, 1);
         assert_eq!(state.selected(), None);
+    }
+
+    #[test]
+    fn window_keeps_the_selected_row_in_view() {
+        let state = ListState::default().with_selected(Some(25));
+        assert_eq!(list_window(&state, 100, 10), (16, 26));
+        let state = ListState::default().with_selected(Some(3));
+        assert_eq!(list_window(&state, 100, 10), (0, 10));
+        assert_eq!(list_window(&ListState::default(), 0, 10), (0, 0));
+        assert_eq!(list_window(&state, 5, 0), (0, 0));
     }
 }

@@ -3,15 +3,14 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, HorizontalAlignment, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::Command;
 use crate::chrome;
 use crate::model::app_theme::{AppTheme, CURATED_FIELDS, FieldKind, FieldSpec, validate_value};
 use crate::paths::Paths;
-use crate::persist::backup::make_backup;
-use crate::persist::theme_io::{read_app_theme, write_app_theme};
+use crate::runtime::{AppThemeSaveStep, JobResult, Task};
 use crate::screens::ScreenAction;
 use crate::ui::dialog::{Dialog, DialogResult};
 use crate::ui::form;
@@ -114,18 +113,20 @@ pub struct AppThemeEditor {
     path_hint: String,
     /// The step a dialog answer resumes.
     pending: Option<ThemePending>,
+    /// Values currently being saved across the asynchronous save flow.
+    save_values: Option<AppTheme>,
     visible_rows: usize,
     /// Why `termux.properties` could not be read, when it could not.
     load_error: Option<String>,
+    load_pending: bool,
+    save_pending: bool,
+    load_revert: bool,
 }
 
 impl AppThemeEditor {
-    /// Load the rows from `termux.properties`.
+    /// Build the rows from defaults; `termux.properties` loads on open.
     pub fn new(paths: &Paths) -> Self {
-        let (theme, load_error) = match read_app_theme(&paths.termux_properties()) {
-            Ok(theme) => (theme, None),
-            Err(error) => (AppTheme::default(), Some(error.to_string())),
-        };
+        let theme = AppTheme::default();
         let rows: Vec<Row> = CURATED_FIELDS
             .iter()
             .map(|spec| {
@@ -147,32 +148,116 @@ impl AppThemeEditor {
             theme,
             path_hint: paths.termux_properties().display().to_string(),
             pending: None,
+            save_values: None,
             visible_rows: DEFAULT_VISIBLE_ROWS,
-            load_error,
+            load_error: None,
+            load_pending: true,
+            save_pending: false,
+            load_revert: false,
         }
     }
 
-    /// The action the editor emits when it is first opened.
-    pub fn opened(&mut self, _paths: &Paths) -> ScreenAction {
-        if let Some(error) = &self.load_error {
-            return ScreenAction::OpenDialog(Dialog::message(
-                &format!("Could not read termux.properties: {error}"),
-                "App theme",
-            ));
+    /// Ask a worker to read `termux.properties`.
+    pub fn opened(&mut self, paths: &Paths) -> ScreenAction {
+        self.load_pending = true;
+        self.load_revert = false;
+        self.load_error = None;
+        ScreenAction::Job(Task::LoadAppTheme {
+            paths: paths.clone(),
+        })
+    }
+
+    /// Whether quitting must wait for an in-flight save.
+    pub fn defers_quit(&self) -> bool {
+        self.save_pending
+    }
+
+    /// Apply one worker result to this editor.
+    pub fn on_job_result(&mut self, result: JobResult, _paths: &Paths) -> ScreenAction {
+        match result {
+            JobResult::AppThemeLoaded(Ok(theme)) => {
+                self.load_pending = false;
+                let revert = std::mem::take(&mut self.load_revert);
+                self.load_error = None;
+                self.theme = theme;
+                self.load_rows();
+                if revert {
+                    ScreenAction::status("Reverted to the file's current values.")
+                } else {
+                    ScreenAction::None
+                }
+            }
+            JobResult::AppThemeLoaded(Err(error)) => {
+                self.load_pending = false;
+                let revert = std::mem::take(&mut self.load_revert);
+                if revert {
+                    return ScreenAction::status(&format!("Revert failed: {error}"));
+                }
+                self.load_error = Some(error.clone());
+                self.theme = AppTheme::default();
+                self.load_rows();
+                ScreenAction::OpenDialog(Dialog::message(
+                    &format!("Could not read termux.properties: {error}"),
+                    "App theme",
+                ))
+            }
+            JobResult::AppThemeSaved(Ok(AppThemeSaveStep::NeedsBackup)) => {
+                self.save_pending = false;
+                let values = self.save_values.take().unwrap_or_default();
+                self.pending = Some(ThemePending::BackupThenWrite {
+                    values: values.clone(),
+                });
+                self.save_values = Some(values);
+                ScreenAction::OpenDialog(Dialog::confirm(
+                    "Back up termux.properties before saving?",
+                    "Back up",
+                    "Skip",
+                ))
+            }
+            JobResult::AppThemeSaved(Ok(AppThemeSaveStep::Saved)) => {
+                self.save_pending = false;
+                self.pending = None;
+                if let Some(values) = self.save_values.take() {
+                    self.theme = values;
+                }
+                self.load_rows();
+                ScreenAction::status_and_reload("Saved termux.properties.")
+            }
+            JobResult::AppThemeSaved(Err(error)) => {
+                self.save_pending = false;
+                self.pending = None;
+                self.save_values = None;
+                if error.starts_with("could not back up") {
+                    ScreenAction::OpenDialog(Dialog::message(&error, "Backup failed"))
+                } else {
+                    ScreenAction::status(&error)
+                }
+            }
+            _ => ScreenAction::None,
         }
-        ScreenAction::None
     }
 
     /// Run the save or revert flow `command` asks for.
     pub fn command(&mut self, command: Command, paths: &Paths) -> ScreenAction {
+        if self.load_pending {
+            return ScreenAction::status("Loading app theme…");
+        }
         match command {
             Command::Save => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
                 if self.load_error.is_some() {
                     return ScreenAction::status("Not saved: settings unreadable");
                 }
                 self.start_save(paths)
             }
-            Command::Revert => self.start_revert(paths),
+            Command::Revert => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
+                self.start_revert(paths)
+            }
             Command::SaveAs => ScreenAction::None,
         }
     }
@@ -188,7 +273,7 @@ impl AppThemeEditor {
         ]
     }
 
-    /// Write the validated values, asking for a backup when the file exists.
+    /// Save the validated values on a worker, asking for a backup when needed.
     pub fn start_save(&mut self, paths: &Paths) -> ScreenAction {
         let values = match self.collect() {
             Ok(values) => values,
@@ -196,22 +281,23 @@ impl AppThemeEditor {
                 return ScreenAction::OpenDialog(Dialog::message(&message, "Invalid setting"));
             }
         };
-        if paths.termux_properties().exists() {
-            self.pending = Some(ThemePending::BackupThenWrite { values });
-            return ScreenAction::OpenDialog(Dialog::confirm(
-                "Back up termux.properties before saving?",
-                "Back up",
-                "Skip",
-            ));
-        }
-        self.write(paths, values)
+        self.save_values = Some(values.clone());
+        self.save_pending = true;
+        ScreenAction::Job(Task::SaveAppTheme {
+            paths: paths.clone(),
+            values,
+            backup: None,
+        })
     }
 
-    /// Reload every row from `termux.properties`.
+    /// Reload every row from `termux.properties` on a worker.
     pub fn start_revert(&mut self, paths: &Paths) -> ScreenAction {
-        self.theme = read_app_theme(&paths.termux_properties()).unwrap_or_default();
-        self.load_rows();
-        ScreenAction::status("Reverted to the file's current values.")
+        self.load_pending = true;
+        self.load_revert = true;
+        self.load_error = None;
+        ScreenAction::Job(Task::LoadAppTheme {
+            paths: paths.clone(),
+        })
     }
 
     /// Advance the save flow once a dialog has answered.
@@ -221,16 +307,13 @@ impl AppThemeEditor {
         };
         match (pending, result) {
             (ThemePending::BackupThenWrite { values }, DialogResult::Confirmed(confirmed)) => {
-                if confirmed
-                    && let Err(error) =
-                        make_backup(&paths.termux_properties(), &paths.backups_dir(), "termux")
-                {
-                    return ScreenAction::OpenDialog(Dialog::message(
-                        &format!("Could not back up termux.properties: {error}"),
-                        "Backup failed",
-                    ));
-                }
-                self.write(paths, values)
+                self.save_values = Some(values.clone());
+                self.save_pending = true;
+                ScreenAction::Job(Task::SaveAppTheme {
+                    paths: paths.clone(),
+                    values,
+                    backup: Some(confirmed),
+                })
             }
             (ThemePending::BackupThenWrite { .. }, _) => ScreenAction::None,
         }
@@ -250,8 +333,20 @@ impl AppThemeEditor {
 
     /// Handle a key press, returning the action the app should apply.
     pub fn handle_key(&mut self, key: KeyEvent) -> ScreenAction {
+        if self.load_pending {
+            return if key.code == KeyCode::Esc {
+                ScreenAction::Pop
+            } else {
+                ScreenAction::None
+            };
+        }
         match key.code {
-            KeyCode::Esc => return ScreenAction::Pop,
+            KeyCode::Esc => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
+                return ScreenAction::Pop;
+            }
             KeyCode::Tab | KeyCode::Down => {
                 self.focus = (self.focus + 1).min(self.rows.len() - 1);
                 self.scroll_to_focus();
@@ -307,25 +402,25 @@ impl AppThemeEditor {
         }
     }
 
-    /// Write `values` to `termux.properties`, reload and report.
-    fn write(&mut self, paths: &Paths, values: AppTheme) -> ScreenAction {
-        let path = paths.termux_properties();
-        if let Err(error) = write_app_theme(&path, &values, true) {
-            return ScreenAction::status(&format!("could not save {}: {error}", path.display()));
-        }
-        self.theme = values;
-        self.load_rows();
-        ScreenAction::status_and_reload("Saved termux.properties.")
-    }
-
     /// Move [`AppThemeEditor::scroll`] the least amount that keeps the focused
     /// row inside the visible rows.
     fn scroll_to_focus(&mut self) {
+        self.scroll = self.scroll_for(self.visible_rows);
+    }
+
+    /// The first form row needed to keep the focused row in `visible_rows`,
+    /// derived from the current frame so drawing stays read-only.
+    fn scroll_for(&self, visible_rows: usize) -> usize {
+        if visible_rows == 0 {
+            return self.scroll;
+        }
         let row = row_of(self.focus);
         if row < self.scroll {
-            self.scroll = row;
-        } else if row >= self.scroll + self.visible_rows {
-            self.scroll = row + 1 - self.visible_rows;
+            row
+        } else if row >= self.scroll + visible_rows {
+            row + 1 - visible_rows
+        } else {
+            self.scroll
         }
     }
 
@@ -350,7 +445,14 @@ impl AppThemeEditor {
 
     /// Draw the scrolling form of section rules and labelled rows.
     fn render_form(&self, frame: &mut Frame, area: Rect, ui: &Ui) {
-        let block = pane(ui, " app theme");
+        let title = if self.load_pending {
+            " app theme · loading"
+        } else if self.load_error.is_some() {
+            " app theme (error)"
+        } else {
+            " app theme"
+        };
+        let block = pane(ui, title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -358,11 +460,12 @@ impl AppThemeEditor {
         }
         let slots = slots();
         let visible = self.visible_rows.min(inner.height as usize);
-        let end = (self.scroll + visible).min(slots.len());
-        for (row, slot) in slots.iter().enumerate().take(end).skip(self.scroll) {
+        let scroll = self.scroll_for(visible);
+        let end = (scroll + visible).min(slots.len());
+        for (row, slot) in slots.iter().enumerate().take(end).skip(scroll) {
             let row_area = Rect {
                 x: inner.x,
-                y: inner.y + (row - self.scroll) as u16,
+                y: inner.y + (row - scroll) as u16,
                 width: inner.width,
                 height: 1,
             };
@@ -414,13 +517,18 @@ fn render_row(frame: &mut Frame, area: Rect, row: &Row, focused: bool, ui: &Ui) 
     let label_width = LABEL_WIDTH.min(area.width);
     let [label_area, rest] =
         Layout::horizontal([Constraint::Length(label_width), Constraint::Min(0)]).areas(area);
-    let label = if row.spec.help.is_empty() {
+    let mut label = if row.spec.help.is_empty() {
         row.spec.label.to_owned()
     } else {
         format!("{}  ·  {}", row.spec.label, row.spec.help)
     };
+    if row.invalid {
+        label = format!("! {label}");
+    }
     let label_style = if row.invalid {
-        Style::default().fg(ui.palette.error)
+        Style::default()
+            .fg(ui.palette.error)
+            .add_modifier(Modifier::BOLD)
     } else if focused {
         Style::default()
             .fg(ui.palette.primary)
@@ -442,11 +550,15 @@ fn render_row(frame: &mut Frame, area: Rect, row: &Row, focused: bool, ui: &Ui) 
         Layout::horizontal([Constraint::Min(1), Constraint::Length(key_width)]).areas(rest);
 
     let control_style = if row.invalid {
-        Style::default().fg(ui.palette.error).bg(ui.palette.boost)
+        Style::default()
+            .fg(ui.palette.error)
+            .bg(ui.palette.boost)
+            .add_modifier(Modifier::BOLD)
     } else if focused {
         Style::default()
-            .fg(Color::White)
+            .fg(ui.palette.accent_foreground)
             .bg(chrome::accent(ui.palette.dark))
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
             .fg(ui.palette.foreground)

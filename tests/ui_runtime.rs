@@ -54,3 +54,25 @@ fn reload_failure_shows_hint() {
     let rendered = render_text(&mut app, 100, 30);
     assert!(rendered.contains("termux-reload-settings"));
 }
+
+#[test]
+fn q_is_typed_in_the_font_filter_instead_of_quitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(Paths::new(dir.path()));
+    open_fonts(&mut app);
+    app.handle_key(key(KeyCode::Char('/')));
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(!app.should_quit());
+}
+
+#[test]
+fn q_is_typed_in_a_dialog_prompt_instead_of_quitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(Paths::new(dir.path()));
+    open_picker(&mut app);
+    app.handle_key(key(KeyCode::Char('R')));
+    assert!(app.dialog().is_some());
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(!app.should_quit());
+    assert!(app.dialog().is_some());
+}

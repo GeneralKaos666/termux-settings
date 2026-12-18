@@ -1,7 +1,9 @@
 mod support;
 
 use crossterm::event::KeyCode;
-use support::{editor_app, editor_with, focus_background_cleared, key, open_editor, render_text};
+use support::{
+    ctrl, editor_app, editor_with, focus_background_cleared, key, open_editor, render_text,
+};
 use termux_settings::app::App;
 use termux_settings::paths::Paths;
 
@@ -80,6 +82,19 @@ fn form_sits_above_the_preview() {
     );
     assert!(text.contains("background"), "the preview keeps its samples");
     assert!(text.contains("cursor"), "the whole swatch grid fits");
+}
+
+#[test]
+fn ctrl_a_moves_to_the_line_start_instead_of_opening_save_as() {
+    let mut app = editor_app();
+    focus_background_cleared(&mut app);
+    for ch in "#112233".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(ctrl('a'));
+    app.handle_key(key(KeyCode::Char('X')));
+    assert!(app.dialog().is_none(), "ctrl+a must not trigger Save As");
+    assert_eq!(support::editor_mut(&mut app).fields[0].value(), "X#112233");
 }
 
 #[test]

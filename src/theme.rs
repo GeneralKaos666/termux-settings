@@ -106,6 +106,8 @@ pub struct Palette {
     pub panel: Color,
     pub boost: Color,
     pub muted: Color,
+    /// Foreground used on the accent highlight background.
+    pub accent_foreground: Color,
     pub dark: bool,
 }
 
@@ -143,6 +145,7 @@ impl Palette {
             panel: rgb_color(blend(background, toward, 0.10)),
             boost: rgb_color(blend(background, toward, 0.17)),
             muted: rgb_color(blend(foreground, background, 0.35)),
+            accent_foreground: Color::Rgb(0xff, 0xff, 0xff),
             dark,
         }
     }

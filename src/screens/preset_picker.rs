@@ -6,23 +6,20 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
 use crate::chrome;
-use crate::library::{
-    ThemeRef, active_theme_path, apply_theme, delete_theme, rename_theme, scan_themes,
-};
+use crate::library::{ThemeLibraryData, ThemeRef};
 use crate::model::colors::TerminalColors;
 use crate::paths::Paths;
-use crate::persist::colors_io::read_colors;
-use crate::presets::materialize;
+use crate::runtime::{JobResult, Task};
 use crate::screens::ScreenAction;
 use crate::ui::dialog::{Dialog, DialogResult};
-use crate::ui::focus::{Move, list_move};
+use crate::ui::focus::{ListFocus, Move, list_move, list_window};
 use crate::ui::input::Field;
 use crate::ui::text;
 use crate::ui::{Ui, pane, stacked};
@@ -44,13 +41,6 @@ const MIN_LIST_PANE_ROWS: u16 = 8;
 /// Rows the preview needs to show its name and a few mock-session lines; a
 /// shorter preview is dropped so the list keeps the rows.
 const MIN_PREVIEW_ROWS: u16 = 7;
-
-/// Which region of the picker has the keyboard.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Focus {
-    List,
-    Filter,
-}
 
 /// A library change waiting for the user to confirm it in a dialog.
 #[derive(Clone, Debug)]
@@ -77,46 +67,37 @@ pub struct PresetPicker {
     pub active: Option<PathBuf>,
     /// The theme library root, for computing the active theme's label.
     colors_root: PathBuf,
-    focus: Focus,
+    focus: ListFocus,
     /// The delete or rename the open dialog is confirming.
     pending: Option<Pending>,
+    /// Whether the library worker is still loading or reloading.
+    loading: bool,
+    /// The theme path to keep highlighted when the next library scan lands.
+    pending_select: Option<PathBuf>,
 }
 
 /// Scan the library, seeding the built-in themes when it is empty.
 pub fn load_themes(paths: &Paths) -> Vec<ThemeRef> {
-    let root = paths.colors_root();
-    let mut themes = scan_themes(&root);
-    if themes.is_empty() {
-        let _ = materialize(&root.join("builtin"));
-        themes = scan_themes(&root);
-    }
-    themes
+    crate::library::load_themes(paths)
 }
 
 impl PresetPicker {
-    /// Build the picker for `paths`, selecting the first theme.
+    /// Build the picker with an empty library; themes load on open.
     pub fn new(paths: &Paths) -> Self {
-        let all = load_themes(paths);
-        let visible: Vec<usize> = (0..all.len()).collect();
-        let list = if visible.is_empty() {
-            ListState::default()
-        } else {
-            ListState::default().with_selected(Some(0))
-        };
-        let mut picker = Self {
-            active: active_theme_path(&paths.colors_properties()),
-            all,
-            visible,
+        Self {
+            all: Vec::new(),
+            visible: Vec::new(),
             filter: Field::new(""),
-            list,
+            list: ListState::default(),
             cache: HashMap::new(),
             canon: HashMap::new(),
+            active: None,
             colors_root: paths.colors_root(),
-            focus: Focus::List,
+            focus: ListFocus::List,
             pending: None,
-        };
-        picker.fill_cache();
-        picker
+            loading: true,
+            pending_select: None,
+        }
     }
 
     /// The theme under the highlighted row.
@@ -130,17 +111,32 @@ impl PresetPicker {
         self.list.selected().filter(|row| *row < self.visible.len())
     }
 
-    /// Read every theme's colours and canonical path once, up front, so the
-    /// draw path never touches the filesystem.
-    fn fill_cache(&mut self) {
-        for theme in &self.all {
-            self.cache
-                .entry(theme.path.clone())
-                .or_insert_with(|| read_colors(&theme.path).unwrap_or_default());
-            self.canon.entry(theme.path.clone()).or_insert_with(|| {
-                std::fs::canonicalize(&theme.path).unwrap_or_else(|_| theme.path.clone())
-            });
-        }
+    /// Replace the library with a fresh worker snapshot, preserving the
+    /// current filter and, when possible, the highlighted theme.
+    fn apply_library(&mut self, data: ThemeLibraryData) {
+        let previous = self
+            .pending_select
+            .take()
+            .or_else(|| self.selected().map(|theme| theme.path.clone()));
+        self.all = data.themes;
+        self.cache = data.cache;
+        self.canon = data.canon;
+        self.active = data.active;
+        let needle = self.filter.value().to_lowercase();
+        self.visible = (0..self.all.len())
+            .filter(|&index| {
+                self.all
+                    .get(index)
+                    .is_some_and(|theme| theme.label().to_lowercase().contains(&needle))
+            })
+            .collect();
+        let keep = previous.and_then(|path| {
+            self.visible
+                .iter()
+                .position(|&index| self.all.get(index).is_some_and(|theme| theme.path == path))
+        });
+        self.list
+            .select(keep.or_else(|| (!self.visible.is_empty()).then_some(0)));
     }
 
     /// The colours of the theme at `row`, read once and cached.
@@ -188,19 +184,69 @@ impl PresetPicker {
             .select(keep.or_else(|| (!self.visible.is_empty()).then_some(0)));
     }
 
-    /// The action the picker emits when it is first opened: preview the first
-    /// theme, as the Python screen does on mount.
-    pub fn opened(&mut self, _paths: &Paths) -> ScreenAction {
-        match self.selected_row() {
-            Some(row) => ScreenAction::applied(self.colors_for(row), ""),
-            None => ScreenAction::None,
+    /// Start loading the library; the first theme is previewed when it lands.
+    pub fn opened(&mut self, paths: &Paths) -> ScreenAction {
+        self.loading = true;
+        ScreenAction::Job(Task::LoadThemes {
+            paths: paths.clone(),
+            seed: true,
+        })
+    }
+
+    /// Apply a worker result for this picker.
+    pub fn on_job_result(&mut self, result: JobResult, _paths: &Paths) -> ScreenAction {
+        match result {
+            JobResult::ThemesLoaded(data) => {
+                self.loading = false;
+                self.apply_library(data);
+                self.refresh()
+            }
+            JobResult::ThemeApplied {
+                path,
+                label,
+                active,
+            } => match active {
+                Ok(active) => {
+                    self.active = active;
+                    ScreenAction::status_and_reload(&format!("Saved {label}."))
+                }
+                Err(_) => ScreenAction::status(&format!("theme not found: {}", path.display())),
+            },
+            JobResult::ThemeDeleted(result) => match result {
+                Ok((name, library)) => {
+                    self.apply_library(library);
+                    self.refresh_with(format!("Deleted {name}."))
+                }
+                Err(error) => ScreenAction::status(&format!("Delete failed: {error}")),
+            },
+            JobResult::ThemeRenamed(result) => match result {
+                Ok(outcome) => {
+                    let renamed = outcome.renamed.clone();
+                    let link_error = outcome.link_error.clone();
+                    self.pending_select = Some(renamed.clone());
+                    self.apply_library(outcome.library);
+                    if let Some(error) = link_error {
+                        ScreenAction::status(&format!(
+                            "Renamed, but the active link failed: {error}"
+                        ))
+                    } else {
+                        let stem = renamed
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.refresh_with(format!("Renamed to {stem}."))
+                    }
+                }
+                Err(error) => ScreenAction::status(&format!("Rename failed: {error}")),
+            },
+            _ => ScreenAction::None,
         }
     }
 
     /// The key bindings the help bar shows for this screen, by focus.
     pub fn help(&self) -> Vec<(&'static str, &'static str)> {
         match self.focus {
-            Focus::List => vec![
+            ListFocus::List => vec![
                 ("↑/↓", "move"),
                 ("Enter", "apply"),
                 ("r", "reload"),
@@ -208,40 +254,60 @@ impl PresetPicker {
                 ("R", "rename"),
                 ("Tab", "filter"),
             ],
-            Focus::Filter => vec![("type", "filter"), ("Enter", "done"), ("Esc", "clear")],
+            ListFocus::Filter => vec![("type", "filter"), ("Enter", "done"), ("Esc", "clear")],
         }
     }
 
     /// Handle a key press, returning the action the app should apply.
     pub fn handle_key(&mut self, key: KeyEvent, paths: &Paths) -> ScreenAction {
+        if self.focus == ListFocus::List && key.code == KeyCode::Char('q') {
+            return ScreenAction::Quit;
+        }
         match key.code {
             KeyCode::Esc => return ScreenAction::Pop,
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = if self.focus == Focus::List {
-                    Focus::Filter
+                self.focus = if self.focus == ListFocus::List {
+                    ListFocus::Filter
                 } else {
-                    Focus::List
+                    ListFocus::List
                 };
                 return ScreenAction::None;
             }
             _ => {}
         }
         match self.focus {
-            Focus::List => self.handle_list_key(key, paths),
-            Focus::Filter => self.handle_filter_key(key),
+            ListFocus::List => self.handle_list_key(key, paths),
+            ListFocus::Filter => self.handle_filter_key(key),
         }
     }
 
     /// Handle a key press while the theme list has focus.
     fn handle_list_key(&mut self, key: KeyEvent, paths: &Paths) -> ScreenAction {
         match key.code {
-            KeyCode::Enter => return self.apply(paths),
-            KeyCode::Char('r') => {
-                self.reload(paths);
-                return self.refresh();
+            KeyCode::Enter => {
+                if self.loading {
+                    return ScreenAction::None;
+                }
+                return self.apply(paths);
             }
-            KeyCode::Char('d') => return self.confirm_delete(),
-            KeyCode::Char('R') => return self.prompt_rename(),
+            KeyCode::Char('r') => {
+                if self.loading {
+                    return ScreenAction::None;
+                }
+                return self.reload(paths);
+            }
+            KeyCode::Char('d') => {
+                if self.loading {
+                    return ScreenAction::None;
+                }
+                return self.confirm_delete();
+            }
+            KeyCode::Char('R') => {
+                if self.loading {
+                    return ScreenAction::None;
+                }
+                return self.prompt_rename();
+            }
             _ => {}
         }
         let movement = match key.code {
@@ -263,7 +329,7 @@ impl PresetPicker {
     /// Handle a key press while the filter has focus.
     fn handle_filter_key(&mut self, key: KeyEvent) -> ScreenAction {
         if key.code == KeyCode::Enter {
-            self.focus = Focus::List;
+            self.focus = ListFocus::List;
             return ScreenAction::None;
         }
         if self.filter.handle_key(key) {
@@ -294,39 +360,27 @@ impl PresetPicker {
         }
     }
 
-    /// Re-scan the library, keeping the filter and, when possible, the
-    /// highlighted theme.
-    pub fn reload(&mut self, paths: &Paths) {
-        let previous = self.selected().map(|theme| theme.path.clone());
-        self.all = scan_themes(&paths.colors_root());
-        self.cache.clear();
-        self.canon.clear();
-        self.fill_cache();
-        let needle = self.filter.value().to_owned();
-        self.visible = (0..self.all.len()).collect();
-        self.apply_filter(&needle);
-        if let Some(path) = previous {
-            let row = self
-                .visible
-                .iter()
-                .position(|&index| self.all.get(index).is_some_and(|theme| theme.path == path));
-            if let Some(row) = row {
-                self.list.select(Some(row));
-            }
-        }
-        self.active = active_theme_path(&paths.colors_properties());
+    /// Re-scan the library off the UI thread, keeping the filter and, when
+    /// possible, the highlighted theme.
+    pub fn reload(&mut self, paths: &Paths) -> ScreenAction {
+        self.pending_select = self.selected().map(|theme| theme.path.clone());
+        self.loading = true;
+        ScreenAction::Job(Task::LoadThemes {
+            paths: paths.clone(),
+            seed: false,
+        })
     }
 
-    /// Link `colors.properties` to the highlighted theme.
-    pub fn apply(&mut self, paths: &Paths) -> ScreenAction {
+    /// Link `colors.properties` to the highlighted theme on a worker.
+    pub fn apply(&mut self, _paths: &Paths) -> ScreenAction {
         let Some(theme) = self.selected().cloned() else {
             return ScreenAction::None;
         };
-        if apply_theme(&theme.path, &paths.colors_properties()).is_err() {
-            return ScreenAction::status(&format!("theme not found: {}", theme.path.display()));
-        }
-        self.active = std::fs::canonicalize(&theme.path).ok();
-        ScreenAction::status_and_reload(&format!("Saved {}.", theme.label()))
+        ScreenAction::Job(Task::ApplyTheme {
+            colors_properties: _paths.colors_properties(),
+            theme: theme.path.clone(),
+            label: theme.label(),
+        })
     }
 
     /// Whether `theme` is the one currently linked from `colors.properties`.
@@ -378,50 +432,28 @@ impl PresetPicker {
                 {
                     return ScreenAction::status("Cannot delete the active theme.");
                 }
+                self.pending_select = None;
                 let name = path
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if let Err(error) = delete_theme(&path) {
-                    return ScreenAction::status(&format!("Delete failed: {error}"));
-                }
-                self.reload(paths);
-                self.refresh_with(format!("Deleted {name}."))
+                ScreenAction::Job(Task::DeleteTheme {
+                    paths: paths.clone(),
+                    path,
+                    name,
+                })
             }
             (Pending::RenameTheme(path), DialogResult::Text(Some(name))) => {
                 let was_active = self
                     .active
                     .as_ref()
                     .is_some_and(|active| self.canon.get(&path) == Some(active));
-                let renamed = match rename_theme(&path, &name) {
-                    Ok(renamed) => renamed,
-                    Err(error) => {
-                        return ScreenAction::status(&format!("Rename failed: {error}"));
-                    }
-                };
-                if was_active {
-                    if let Err(error) = apply_theme(&renamed, &paths.colors_properties()) {
-                        return ScreenAction::status(&format!(
-                            "Renamed, but the active link failed: {error}"
-                        ));
-                    }
-                    self.active = std::fs::canonicalize(&renamed).ok();
-                }
-                self.reload(paths);
-                if let Some(row) = self.visible.iter().position(|&index| {
-                    self.all
-                        .get(index)
-                        .is_some_and(|theme| theme.path == renamed)
-                }) {
-                    self.list.select(Some(row));
-                }
-                self.refresh_with(format!(
-                    "Renamed to {}.",
-                    renamed
-                        .file_stem()
-                        .map(|stem| stem.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ))
+                ScreenAction::Job(Task::RenameTheme {
+                    paths: paths.clone(),
+                    path,
+                    new_name: name,
+                    retarget: was_active.then(|| paths.colors_properties()),
+                })
             }
             _ => ScreenAction::None,
         }
@@ -449,11 +481,15 @@ impl PresetPicker {
 
     /// Draw the bordered filter-plus-list pane.
     fn render_list(&self, frame: &mut Frame, area: Rect, ui: &Ui) {
-        let title = format!(
-            " themes ({}) · active: {}",
-            self.visible.len(),
-            self.active_label()
-        );
+        let title = if self.loading && self.all.is_empty() {
+            " themes · loading".to_owned()
+        } else {
+            format!(
+                " themes ({}) · active: {}",
+                self.visible.len(),
+                self.active_label()
+            )
+        };
         let block = pane(ui, &title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -463,10 +499,11 @@ impl PresetPicker {
         let [filter_area, list_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
 
-        let filter_style = if self.focus == Focus::Filter {
+        let filter_style = if self.focus == ListFocus::Filter {
             Style::default()
                 .bg(ui.palette.boost)
                 .fg(ui.palette.foreground)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(ui.palette.muted)
         };
@@ -475,14 +512,26 @@ impl PresetPicker {
         } else {
             self.filter.value().to_owned()
         };
+        let text = if self.focus == ListFocus::Filter {
+            format!("{} {text}", ui.glyphs.marker())
+        } else {
+            text
+        };
         frame.render_widget(Paragraph::new(text).style(filter_style), filter_area);
 
+        let list_rows = list_area.height as usize;
+        let (start, end) = list_window(&self.list, self.visible.len(), list_rows);
         let items: Vec<ListItem> = if self.visible.is_empty() {
+            let message = if self.loading {
+                "Loading themes…"
+            } else {
+                "No themes found."
+            };
             vec![ListItem::new(
-                Line::from("No themes found.").style(Style::default().fg(ui.palette.muted)),
+                Line::from(message).style(Style::default().fg(ui.palette.muted)),
             )]
         } else {
-            self.visible
+            self.visible[start..end]
                 .iter()
                 .filter_map(|&index| self.all.get(index))
                 .map(|theme| {
@@ -504,12 +553,11 @@ impl PresetPicker {
             .highlight_style(
                 Style::default()
                     .bg(chrome::accent(ui.palette.dark))
-                    .fg(Color::White)
+                    .fg(ui.palette.accent_foreground)
                     .add_modifier(Modifier::BOLD),
             )
             .style(Style::default().bg(ui.palette.surface));
 
-        let list_rows = list_area.height as usize;
         if self.visible.len() > list_rows {
             let mut scroll = ScrollbarState::new(self.visible.len())
                 .position(self.list.selected().unwrap_or(0).min(self.visible.len()));
@@ -520,7 +568,12 @@ impl PresetPicker {
             );
         }
 
-        let mut list_state = self.list;
+        let selected = self
+            .list
+            .selected()
+            .map(|row| row.saturating_sub(start))
+            .filter(|row| *row < end.saturating_sub(start));
+        let mut list_state = ListState::default().with_selected(selected);
         frame.render_stateful_widget(list, list_area, &mut list_state);
     }
 
@@ -533,8 +586,13 @@ impl PresetPicker {
             return;
         }
         let Some(row) = self.selected_row() else {
+            let message = if self.loading {
+                "Loading themes…"
+            } else {
+                "No themes found."
+            };
             frame.render_widget(
-                Paragraph::new("No themes found.").style(Style::default().fg(ui.palette.muted)),
+                Paragraph::new(message).style(Style::default().fg(ui.palette.muted)),
                 inner,
             );
             return;

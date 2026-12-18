@@ -66,3 +66,29 @@ fn multiline_confirm_renders_every_line() {
         assert!(rendered.contains(word), "missing word: {word}");
     }
 }
+
+#[test]
+fn prompt_field_and_buttons_occupy_separate_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(Paths::new(dir.path()));
+    app.open_dialog(Dialog::prompt("Name", "newtheme"));
+    let rendered = render_text(&mut app, 80, 24);
+    let field_row = support::row_of(&rendered, "newtheme").expect("prompt field is drawn");
+    let button_row = support::row_of(&rendered, "OK").expect("prompt buttons are drawn");
+    assert_ne!(
+        field_row, button_row,
+        "prompt field collides with buttons:\n{rendered}"
+    );
+}
+
+#[test]
+fn dialog_keeps_the_screen_behind_it_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(Paths::new(dir.path()));
+    app.open_dialog(Dialog::message("Something failed.", "Notice"));
+    let rendered = render_text(&mut app, 100, 30);
+    assert!(
+        rendered.contains("termux-settings"),
+        "dialog cleared the screen background:\n{rendered}"
+    );
+}

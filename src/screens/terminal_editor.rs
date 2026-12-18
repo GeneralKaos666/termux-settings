@@ -10,11 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::Command;
-use crate::library::{active_theme_path, apply_theme};
 use crate::model::colors::{ColorField, PALETTE_SIZE, Rgb, TerminalColors};
 use crate::paths::Paths;
-use crate::persist::backup::make_backup;
-use crate::persist::colors_io::{read_colors, write_colors};
+use crate::runtime::{JobResult, Task, TerminalLoadSource, TerminalSaveMode, TerminalSaveStep};
 use crate::screens::ScreenAction;
 use crate::ui::dialog::{Dialog, DialogResult};
 use crate::ui::form;
@@ -54,26 +52,25 @@ const MIN_FORM_PANE_ROWS: u16 = 8;
 /// shorter preview is dropped so the form keeps the rows.
 const MIN_PREVIEW_ROWS: u16 = 9;
 
-/// The step a dialog answer resumes, set just before the dialog opens.
+/// The dialog currently open for a save flow.
 #[derive(Clone, Debug)]
 pub enum TerminalPending {
-    /// Back up, then write to the theme the editor was opened on.
-    WriteAfterBackup {
-        target: PathBuf,
-        colors: TerminalColors,
-    },
-    /// The Save As prompt is open for these colours.
+    /// The Save As name prompt.
     NameForSaveAs { colors: TerminalColors },
-    /// The overwrite question is open for an existing target.
-    Overwrite {
-        target: PathBuf,
-        colors: TerminalColors,
-    },
-    /// Back up, then write a new theme file.
-    BackupThenWriteAs {
-        target: PathBuf,
-        colors: TerminalColors,
-    },
+    /// The backup-before-saving confirmation.
+    Backup,
+    /// The overwrite-existing-theme confirmation.
+    Overwrite,
+}
+
+/// State carried across the steps of one asynchronous save flow.
+#[derive(Clone, Debug)]
+struct SaveRequest {
+    target: PathBuf,
+    colors: TerminalColors,
+    mode: TerminalSaveMode,
+    backup: Option<bool>,
+    overwrite: Option<bool>,
 }
 
 /// Turn a user-typed theme name into a safe file stem.
@@ -127,18 +124,19 @@ pub struct TerminalEditor {
     pub base: TerminalColors,
     /// The step a dialog answer resumes.
     pending: Option<TerminalPending>,
+    /// The request being advanced through the asynchronous save flow.
+    save_request: Option<SaveRequest>,
     visible_rows: usize,
+    load_pending: bool,
+    save_pending: bool,
+    load_revert: bool,
+    load_error: Option<String>,
 }
 
 impl TerminalEditor {
-    /// Load the fields from the active theme, or from the defaults when no
-    /// theme is linked.
-    pub fn new(paths: &Paths) -> Self {
-        let target = active_theme_path(&paths.colors_properties());
-        let base = match &target {
-            Some(path) => read_colors(path).unwrap_or_default(),
-            None => TerminalColors::default(),
-        };
+    /// Build an empty editor; the active theme loads on open.
+    pub fn new(_paths: &Paths) -> Self {
+        let base = TerminalColors::default();
         let fields =
             std::array::from_fn(|index| Field::new(&base.field(ColorField::ALL[index]).to_hex()));
         Self {
@@ -146,17 +144,128 @@ impl TerminalEditor {
             fields,
             focus: 0,
             scroll: 0,
-            target,
+            target: None,
             base,
             pending: None,
+            save_request: None,
             visible_rows: DEFAULT_VISIBLE_ROWS,
+            load_pending: true,
+            save_pending: false,
+            load_revert: false,
+            load_error: None,
         }
     }
 
-    /// The action the editor emits when it is first opened: preview the
-    /// colours it loaded.
-    pub fn opened(&mut self) -> ScreenAction {
-        ScreenAction::applied(self.current_colors(), "")
+    /// Ask a worker to read the active theme, then preview what it loaded.
+    pub fn opened(&mut self, paths: &Paths) -> ScreenAction {
+        self.load_pending = true;
+        self.load_revert = false;
+        self.load_error = None;
+        ScreenAction::Job(Task::LoadTerminalEditor {
+            paths: paths.clone(),
+            source: TerminalLoadSource::Initial,
+        })
+    }
+
+    /// Whether quitting must wait for the save worker to finish.
+    pub fn defers_quit(&self) -> bool {
+        self.save_pending
+    }
+
+    /// Apply one worker result to this editor.
+    pub fn on_job_result(&mut self, result: JobResult, _paths: &Paths) -> ScreenAction {
+        match result {
+            JobResult::TerminalLoaded(data) => {
+                self.load_pending = false;
+                let revert = std::mem::take(&mut self.load_revert);
+                if let Some(error) = data.error {
+                    self.load_error = Some(error.clone());
+                    if revert {
+                        return ScreenAction::status(&format!("Revert failed: {error}"));
+                    }
+                    self.target = data.target;
+                    self.base = data.base;
+                    self.load_fields();
+                    self.revalidate();
+                    return ScreenAction::status(&format!("Could not read theme: {error}"));
+                }
+                self.load_error = None;
+                self.target = data.target;
+                self.base = data.base;
+                self.load_fields();
+                self.revalidate();
+                if revert {
+                    ScreenAction::status("Reverted to the saved values.")
+                } else {
+                    ScreenAction::applied(self.current_colors(), "")
+                }
+            }
+            JobResult::TerminalSaved(Ok(step)) => match step {
+                TerminalSaveStep::NeedsOverwrite { target, colors } => {
+                    self.save_pending = false;
+                    let file = target
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let request = self.save_request.get_or_insert(SaveRequest {
+                        target: target.clone(),
+                        colors: colors.clone(),
+                        mode: TerminalSaveMode::New,
+                        backup: None,
+                        overwrite: None,
+                    });
+                    request.target = target;
+                    request.colors = colors;
+                    request.mode = TerminalSaveMode::New;
+                    request.overwrite = None;
+                    self.pending = Some(TerminalPending::Overwrite);
+                    ScreenAction::OpenDialog(Dialog::confirm(
+                        &format!("{file} already exists. Overwrite?"),
+                        "Overwrite",
+                        "Cancel",
+                    ))
+                }
+                TerminalSaveStep::NeedsBackup { target, colors } => {
+                    self.save_pending = false;
+                    let request = self.save_request.get_or_insert(SaveRequest {
+                        target: target.clone(),
+                        colors: colors.clone(),
+                        mode: TerminalSaveMode::Existing,
+                        backup: None,
+                        overwrite: None,
+                    });
+                    request.target = target;
+                    request.colors = colors;
+                    request.backup = None;
+                    self.pending = Some(TerminalPending::Backup);
+                    backup_question()
+                }
+                TerminalSaveStep::Saved {
+                    target,
+                    colors,
+                    name,
+                } => {
+                    self.save_pending = false;
+                    self.save_request = None;
+                    self.pending = None;
+                    self.target = Some(target);
+                    self.base = colors;
+                    ScreenAction::status_and_reload(&format!("Saved {name}."))
+                }
+            },
+            JobResult::TerminalSaved(Err(error)) => {
+                self.save_pending = false;
+                self.save_request = None;
+                self.pending = None;
+                if error.starts_with("could not back up") {
+                    ScreenAction::OpenDialog(Dialog::message(&error, "Backup failed"))
+                } else {
+                    ScreenAction::status(&error)
+                }
+            }
+            _ => ScreenAction::None,
+        }
     }
 
     /// The key bindings the help bar shows for this screen.
@@ -165,7 +274,7 @@ impl TerminalEditor {
             ("↑/↓", "field"),
             ("Tab", "next"),
             ("ctrl+s", "save"),
-            ("ctrl+a", "save as"),
+            ("ctrl+shift+s", "save as"),
             ("ctrl+r", "revert"),
             ("Esc", "back"),
         ]
@@ -173,8 +282,20 @@ impl TerminalEditor {
 
     /// Handle a key press, returning the action the app should apply.
     pub fn handle_key(&mut self, key: KeyEvent) -> ScreenAction {
+        if self.load_pending {
+            return if key.code == KeyCode::Esc {
+                ScreenAction::Pop
+            } else {
+                ScreenAction::None
+            };
+        }
         match key.code {
-            KeyCode::Esc => return ScreenAction::Pop,
+            KeyCode::Esc => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
+                return ScreenAction::Pop;
+            }
             KeyCode::Tab | KeyCode::Down => {
                 self.focus = (self.focus + 1).min(FIELD_COUNT - 1);
                 self.revalidate();
@@ -231,10 +352,31 @@ impl TerminalEditor {
 
     /// Run the save or revert flow `command` asks for.
     pub fn command(&mut self, command: Command, paths: &Paths) -> ScreenAction {
+        if self.load_pending {
+            return ScreenAction::status("Loading terminal colors…");
+        }
+        if self.load_error.is_some() && matches!(command, Command::Save | Command::SaveAs) {
+            return ScreenAction::status("Not saved: theme unreadable");
+        }
         match command {
-            Command::Save => self.start_save(paths),
-            Command::SaveAs => self.start_save_as(),
-            Command::Revert => self.start_revert(),
+            Command::Save => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
+                self.start_save(paths)
+            }
+            Command::SaveAs => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
+                self.start_save_as()
+            }
+            Command::Revert => {
+                if self.save_pending {
+                    return ScreenAction::status("Save in progress");
+                }
+                self.start_revert(paths)
+            }
         }
     }
 
@@ -247,12 +389,14 @@ impl TerminalEditor {
         let Some(target) = self.target.clone() else {
             return self.start_save_as_with(colors);
         };
-        let colors_properties = paths.colors_properties();
-        if colors_properties.exists() || colors_properties.is_symlink() {
-            self.pending = Some(TerminalPending::WriteAfterBackup { target, colors });
-            return backup_question();
-        }
-        self.write_and_apply(&target, colors, paths)
+        self.save_request = Some(SaveRequest {
+            target,
+            colors,
+            mode: TerminalSaveMode::Existing,
+            backup: None,
+            overwrite: None,
+        });
+        self.spawn_save(paths)
     }
 
     /// Ask for a name and save the collected colours under it.
@@ -264,16 +408,14 @@ impl TerminalEditor {
     }
 
     /// Reload the fields from the active file, or from the defaults.
-    pub fn start_revert(&mut self) -> ScreenAction {
-        self.base = match &self.target {
-            Some(path) => read_colors(path).unwrap_or_default(),
-            None => TerminalColors::default(),
-        };
-        for (index, field) in self.fields.iter_mut().enumerate() {
-            field.set_value(&self.base.field(ColorField::ALL[index]).to_hex());
-        }
-        self.revalidate();
-        ScreenAction::applied(self.current_colors(), "Reverted to the saved values.")
+    pub fn start_revert(&mut self, paths: &Paths) -> ScreenAction {
+        self.load_pending = true;
+        self.load_revert = true;
+        self.load_error = None;
+        ScreenAction::Job(Task::LoadTerminalEditor {
+            paths: paths.clone(),
+            source: TerminalLoadSource::Explicit(self.target.clone()),
+        })
     }
 
     /// Advance the save flow once a dialog has answered.
@@ -282,32 +424,42 @@ impl TerminalEditor {
             return ScreenAction::None;
         };
         match (pending, result) {
-            (
-                TerminalPending::WriteAfterBackup { target, colors }
-                | TerminalPending::BackupThenWriteAs { target, colors },
-                _,
-            ) => self.write_after_backup(&target, colors, paths),
             (TerminalPending::NameForSaveAs { colors }, DialogResult::Text(Some(name))) => {
                 let file = format!("{}.properties", sanitize_name(&name));
-                let target = paths.colors_root().join("custom").join(&file);
-                if target.exists() {
-                    self.pending = Some(TerminalPending::Overwrite { target, colors });
-                    ScreenAction::OpenDialog(Dialog::confirm(
-                        &format!("{file} already exists. Overwrite?"),
-                        "Overwrite",
-                        "Cancel",
-                    ))
-                } else {
-                    self.begin_write_as(target, colors, paths)
-                }
+                let target = paths.colors_root().join("custom").join(file);
+                self.save_request = Some(SaveRequest {
+                    target,
+                    colors,
+                    mode: TerminalSaveMode::New,
+                    backup: None,
+                    overwrite: None,
+                });
+                self.spawn_save(paths)
             }
             (TerminalPending::NameForSaveAs { .. }, _) => {
+                self.save_request = None;
                 ScreenAction::status("Save As cancelled.")
             }
-            (TerminalPending::Overwrite { target, colors }, DialogResult::Confirmed(true)) => {
-                self.begin_write_as(target, colors, paths)
+            (TerminalPending::Backup, DialogResult::Confirmed(confirmed)) => {
+                if let Some(request) = self.save_request.as_mut() {
+                    request.backup = Some(confirmed);
+                }
+                self.spawn_save(paths)
             }
-            (TerminalPending::Overwrite { .. }, _) => ScreenAction::status("Save As cancelled."),
+            (TerminalPending::Backup, _) => {
+                self.save_request = None;
+                ScreenAction::status("Save cancelled.")
+            }
+            (TerminalPending::Overwrite, DialogResult::Confirmed(true)) => {
+                if let Some(request) = self.save_request.as_mut() {
+                    request.overwrite = Some(true);
+                }
+                self.spawn_save(paths)
+            }
+            (TerminalPending::Overwrite, _) => {
+                self.save_request = None;
+                ScreenAction::status("Save As cancelled.")
+            }
         }
     }
 
@@ -319,69 +471,25 @@ impl TerminalEditor {
         )
     }
 
-    /// Ask for the backup before writing a new theme file, or write directly.
-    fn begin_write_as(
-        &mut self,
-        target: PathBuf,
-        colors: TerminalColors,
-        paths: &Paths,
-    ) -> ScreenAction {
-        let colors_properties = paths.colors_properties();
-        if colors_properties.exists() || colors_properties.is_symlink() {
-            self.pending = Some(TerminalPending::BackupThenWriteAs { target, colors });
-            return backup_question();
-        }
-        self.write_and_apply(&target, colors, paths)
-    }
-
-    /// Back up the current config, then write (cancelling means skip).
-    fn write_after_backup(
-        &mut self,
-        target: &std::path::Path,
-        colors: TerminalColors,
-        paths: &Paths,
-    ) -> ScreenAction {
-        if let Err(error) = make_backup(&paths.colors_properties(), &paths.backups_dir(), "colors")
-        {
-            return ScreenAction::OpenDialog(Dialog::message(
-                &format!("Could not back up the current config: {error}"),
-                "Backup failed",
-            ));
-        }
-        self.write_and_apply(target, colors, paths)
-    }
-
-    /// Write `colors` to `target`, link it when needed, reload and report.
-    fn write_and_apply(
-        &mut self,
-        target: &std::path::Path,
-        colors: TerminalColors,
-        paths: &Paths,
-    ) -> ScreenAction {
-        if let Err(error) = write_colors(target, &colors, true) {
-            return ScreenAction::status(&format!("could not save {}: {error}", target.display()));
-        }
-        let colors_properties = paths.colors_properties();
-        let same = match (
-            std::fs::canonicalize(target),
-            std::fs::canonicalize(&colors_properties),
-        ) {
-            (Ok(target), Ok(active)) => target == active,
-            _ => false,
+    fn spawn_save(&mut self, paths: &Paths) -> ScreenAction {
+        let Some(request) = self.save_request.clone() else {
+            return ScreenAction::status("Save cancelled.");
         };
-        if !same && let Err(error) = apply_theme(target, &colors_properties) {
-            return ScreenAction::status(&format!(
-                "could not activate {}: {error}",
-                target.display()
-            ));
+        self.save_pending = true;
+        ScreenAction::Job(Task::SaveTerminalTheme {
+            paths: paths.clone(),
+            target: request.target,
+            colors: request.colors,
+            mode: request.mode,
+            backup: request.backup,
+            overwrite: request.overwrite,
+        })
+    }
+
+    fn load_fields(&mut self) {
+        for (index, field) in self.fields.iter_mut().enumerate() {
+            field.set_value(&self.base.field(ColorField::ALL[index]).to_hex());
         }
-        self.target = std::fs::canonicalize(target).ok();
-        self.base = colors;
-        let name = target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| target.display().to_string());
-        ScreenAction::status_and_reload(&format!("Saved {name}."))
     }
 
     /// The form row holding field `index`.
@@ -405,11 +513,22 @@ impl TerminalEditor {
     /// Move [`TerminalEditor::scroll`] the least amount that keeps the focused
     /// field inside the visible rows.
     fn scroll_to_focus(&mut self) {
+        self.scroll = self.scroll_for(self.visible_rows);
+    }
+
+    /// The first form row needed to keep the focused field in `visible_rows`,
+    /// derived from the current frame so drawing stays read-only.
+    fn scroll_for(&self, visible_rows: usize) -> usize {
+        if visible_rows == 0 {
+            return self.scroll;
+        }
         let row = Self::row_of(self.focus);
         if row < self.scroll {
-            self.scroll = row;
-        } else if row >= self.scroll + self.visible_rows {
-            self.scroll = row + 1 - self.visible_rows;
+            row
+        } else if row >= self.scroll + visible_rows {
+            row + 1 - visible_rows
+        } else {
+            self.scroll
         }
     }
 
@@ -437,7 +556,14 @@ impl TerminalEditor {
 
     /// Draw the scrolling form of labelled fields.
     fn render_form(&self, frame: &mut Frame, area: Rect, ui: &Ui) {
-        let block = pane(ui, " terminal colors");
+        let title = if self.load_pending {
+            " terminal colors · loading"
+        } else if self.load_error.is_some() {
+            " terminal colors (error)"
+        } else {
+            " terminal colors"
+        };
+        let block = pane(ui, title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -446,11 +572,12 @@ impl TerminalEditor {
         // Never draw past the pane: `visible_rows` is only updated by
         // `on_resize`, so it can still hold the pre-measure default.
         let visible = self.visible_rows.min(inner.height as usize);
-        let end = (self.scroll + visible).min(FORM_ROWS);
-        for row in self.scroll..end {
+        let scroll = self.scroll_for(visible);
+        let end = (scroll + visible).min(FORM_ROWS);
+        for row in scroll..end {
             let row_area = Rect {
                 x: inner.x,
-                y: inner.y + (row - self.scroll) as u16,
+                y: inner.y + (row - scroll) as u16,
                 width: inner.width,
                 height: 1,
             };

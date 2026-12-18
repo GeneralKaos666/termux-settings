@@ -14,8 +14,14 @@ pub struct Terminal;
 impl Terminal {
     /// Enter raw mode and the alternate screen, hiding the cursor.
     pub fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, Hide) {
+            restore();
+            return Err(error);
+        }
+        if let Err(error) = enable_raw_mode() {
+            restore();
+            return Err(error);
+        }
         Ok(Self)
     }
 }

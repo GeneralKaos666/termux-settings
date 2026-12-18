@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 use crate::app::Command;
 use crate::model::colors::TerminalColors;
 use crate::paths::Paths;
-use crate::runtime::Msg;
+use crate::runtime::{JobResult, Task};
 use crate::ui::Ui;
 use crate::ui::dialog::{Dialog, DialogResult};
 
@@ -37,7 +37,6 @@ pub enum ScreenKind {
 }
 
 /// What a screen asks [`crate::app::App`] to do after a key press.
-#[derive(Clone, Debug)]
 pub enum ScreenAction {
     /// Nothing to do.
     None,
@@ -56,8 +55,10 @@ pub enum ScreenAction {
         message: Option<String>,
         reload: bool,
     },
-    /// Download and install a Nerd Font.
-    SpawnDownload { name: String, url: String },
+    /// Run one background task owned by the current screen.
+    Job(Task),
+    /// Run several background tasks owned by the current screen.
+    Tasks(Vec<Task>),
 }
 
 impl ScreenAction {
@@ -132,12 +133,12 @@ impl Screen {
 
     /// Re-read externally mutable data (for example the active theme) after
     /// the screen is revealed again.
-    pub fn reload(&mut self, paths: &Paths) {
+    pub fn reload(&mut self, paths: &Paths) -> ScreenAction {
         match self {
             Self::Main(screen) => screen.reload(paths),
             Self::Presets(screen) => screen.reload(paths),
-            Self::FontsTab(screen) => screen.refresh_entries(paths),
-            _ => {}
+            Self::FontsTab(screen) => screen.reload(paths),
+            _ => ScreenAction::None,
         }
     }
 
@@ -168,9 +169,9 @@ impl Screen {
     /// The action a freshly pushed screen wants the app to apply.
     pub fn opened(&mut self, paths: &Paths) -> ScreenAction {
         match self {
-            Self::Main(_) => ScreenAction::None,
+            Self::Main(screen) => screen.opened(paths),
             Self::Presets(screen) => screen.opened(paths),
-            Self::Terminal(screen) => screen.opened(),
+            Self::Terminal(screen) => screen.opened(paths),
             Self::AppTheme(screen) => screen.opened(paths),
             Self::FontsTab(screen) => screen.opened(paths),
             Self::FontCatalog(screen) => screen.opened(paths),
@@ -200,11 +201,21 @@ impl Screen {
         }
     }
 
-    /// Restore any uncommitted state before the application quits.
-    pub fn on_quit(&mut self, paths: &Paths) -> ScreenAction {
+    /// The cleanup task needed before quitting, if any.
+    pub fn quit_task(&mut self, paths: &Paths) -> Option<Task> {
         match self {
-            Self::FontsTab(screen) => screen.on_quit(paths),
-            _ => ScreenAction::None,
+            Self::FontsTab(screen) => screen.quit_task(paths),
+            _ => None,
+        }
+    }
+
+    /// Whether an in-flight write must finish before quitting.
+    pub fn defers_quit(&self) -> bool {
+        match self {
+            Self::FontsTab(screen) => screen.defers_quit(),
+            Self::Terminal(screen) => screen.defers_quit(),
+            Self::AppTheme(screen) => screen.defers_quit(),
+            _ => false,
         }
     }
 
@@ -217,12 +228,15 @@ impl Screen {
         }
     }
 
-    /// Handle a worker message, if this screen cares.
-    pub fn on_msg(&mut self, msg: &Msg, paths: &Paths) -> ScreenAction {
+    /// Handle a typed worker result owned by this screen.
+    pub fn on_job_result(&mut self, result: JobResult, paths: &Paths) -> ScreenAction {
         match self {
-            Self::FontsTab(screen) => screen.on_msg(msg, paths),
-            Self::FontCatalog(screen) => screen.on_msg(msg, paths),
-            _ => ScreenAction::None,
+            Self::Main(screen) => screen.on_job_result(result, paths),
+            Self::Presets(screen) => screen.on_job_result(result, paths),
+            Self::Terminal(screen) => screen.on_job_result(result, paths),
+            Self::AppTheme(screen) => screen.on_job_result(result, paths),
+            Self::FontsTab(screen) => screen.on_job_result(result, paths),
+            Self::FontCatalog(screen) => screen.on_job_result(result, paths),
         }
     }
 

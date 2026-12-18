@@ -3,9 +3,10 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{HorizontalAlignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::chrome;
 use crate::ui::Ui;
@@ -48,22 +49,38 @@ pub enum Dialog {
 /// The most columns a dialog ever occupies.
 const MAX_WIDTH: u16 = 64;
 
-/// The number of lines `text` wraps to at `width` cells, packing words greedily.
+/// The number of lines `text` wraps to at `width` display cells, packing words
+/// greedily and breaking words that are wider than a whole line.
 fn wrapped_lines(text: &str, width: usize) -> usize {
     if width == 0 {
         return 1;
     }
     let mut lines = 1;
-    let mut line_len = 0;
+    let mut line_width = 0;
     for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        if line_len == 0 {
-            line_len = word_len;
-        } else if line_len + 1 + word_len <= width {
-            line_len += 1 + word_len;
+        let word_width = word.width();
+        let fits = word_width <= width;
+        if line_width == 0 {
+            if fits {
+                line_width = word_width;
+            } else {
+                let full = word_width / width;
+                let rem = word_width % width;
+                lines += if rem == 0 { full - 1 } else { full };
+                line_width = if rem == 0 { width } else { rem };
+            }
+        } else if line_width + 1 + word_width <= width {
+            line_width += 1 + word_width;
         } else {
             lines += 1;
-            line_len = word_len;
+            if fits {
+                line_width = word_width;
+            } else {
+                let full = word_width / width;
+                let rem = word_width % width;
+                lines += if rem == 0 { full - 1 } else { full };
+                line_width = if rem == 0 { width } else { rem };
+            }
         }
     }
     lines
@@ -173,6 +190,7 @@ impl Dialog {
                     .fg(ui.palette.foreground),
             );
         let inner = block.inner(rect);
+        Clear.render(rect, buf);
         block.render(rect, buf);
         if inner.width == 0 || inner.height == 0 {
             return;
@@ -219,10 +237,10 @@ impl Dialog {
                     .style(message_style)
                     .wrap(Wrap { trim: true })
                     .render(message_rect, buf);
-                if inner.height > body + 1 {
+                if inner.height > body {
                     let row = Rect {
                         x: inner.x + 1,
-                        y: inner.y + body + 1,
+                        y: inner.y + body,
                         width: inner.width.saturating_sub(2),
                         height: 1,
                     };
@@ -234,14 +252,14 @@ impl Dialog {
         self.render_buttons(inner, buf, ui);
     }
 
-    /// Rows the wrapped message occupies at `width`.
-    fn body_height(&self, width: u16) -> u16 {
-        wrapped_lines(self.message_text(), width.saturating_sub(2) as usize).max(1) as u16
+    /// Rows the wrapped message occupies in `content_width` cells.
+    fn body_height(&self, content_width: u16) -> u16 {
+        wrapped_lines(self.message_text(), content_width as usize).max(1) as u16
     }
 
     /// Rows the dialog body needs, excluding its borders.
-    fn height(&self, width: u16) -> u16 {
-        let body = self.body_height(width);
+    fn height(&self, outer_width: u16) -> u16 {
+        let body = self.body_height(outer_width.saturating_sub(2));
         match self {
             Self::Confirm { .. } => body + 2, // hint + buttons
             Self::Message { .. } => body + 1, // buttons
@@ -298,7 +316,7 @@ impl Dialog {
             let style = if focus == Some(index) {
                 Style::default()
                     .bg(chrome::accent(ui.palette.dark))
-                    .fg(Color::White)
+                    .fg(ui.palette.accent_foreground)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
@@ -346,7 +364,21 @@ fn render_field(field: &Field, placeholder: &str, row: Rect, buf: &mut Buffer, u
             Style::default().fg(ui.palette.muted),
         );
     }
-    let visible: String = value.chars().skip(offset).take(width).collect();
+    let mut visible = String::new();
+    let mut consumed = 0usize;
+    let mut used = 0usize;
+    for character in value.chars() {
+        let char_width = character.width().unwrap_or(0);
+        if consumed < offset {
+            consumed += char_width;
+            continue;
+        }
+        if used + char_width > width {
+            break;
+        }
+        visible.push(character);
+        used += char_width;
+    }
     let style = Style::default().fg(ui.palette.foreground);
     buf.set_string(row.x, row.y, &visible, style);
 
@@ -383,5 +415,12 @@ mod tests {
             dialog.handle_key(press(KeyCode::Enter)),
             Some(DialogResult::Text(Some("customx".to_owned())))
         );
+    }
+
+    #[test]
+    fn long_wide_words_wrap_by_display_width() {
+        assert_eq!(wrapped_lines("界界界", 4), 2);
+        assert_eq!(wrapped_lines("界界界", 6), 1);
+        assert_eq!(wrapped_lines("界界界界界", 4), 3);
     }
 }

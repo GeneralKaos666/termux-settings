@@ -2,7 +2,7 @@ mod support;
 
 use crossterm::event::KeyCode;
 use std::os::unix::fs::PermissionsExt;
-use support::{key, minimal_ttf, open_fonts, render_text};
+use support::{key, minimal_ttf, open_fonts, render_text, settle};
 use termux_settings::app::App;
 use termux_settings::model::font_slot::FontSlot;
 use termux_settings::paths::Paths;
@@ -27,8 +27,10 @@ fn preview_then_quit_restores() {
     let (mut app, paths) = fonts_app();
 
     app.handle_key(key(KeyCode::Char('p')));
+    settle(&mut app);
     app.handle_key(key(KeyCode::Char('s')));
     app.handle_key(key(KeyCode::Char('p')));
+    settle(&mut app);
 
     assert_eq!(
         std::fs::read(paths.font_slot_path(FontSlot::Regular)).unwrap(),
@@ -40,6 +42,7 @@ fn preview_then_quit_restores() {
     );
 
     app.handle_key(key(KeyCode::Char('q')));
+    settle(&mut app);
     assert!(app.should_quit());
 
     assert_eq!(
@@ -57,12 +60,14 @@ fn esc_restores_then_pops() {
     let (mut app, paths) = fonts_app();
 
     app.handle_key(key(KeyCode::Char('p')));
+    settle(&mut app);
     assert_eq!(
         std::fs::read(paths.font_slot_path(FontSlot::Regular)).unwrap(),
         minimal_ttf()
     );
 
     app.handle_key(key(KeyCode::Esc));
+    settle(&mut app);
     assert_eq!(
         std::fs::read(paths.font_slot_path(FontSlot::Regular)).unwrap(),
         b"orig-regular"
@@ -109,11 +114,13 @@ fn import_flow_offers_clash_dialog() {
     assert!(app.dialog().is_some());
 
     app.resolve_dialog(DialogResult::Text(Some(src.to_string_lossy().into_owned())));
+    settle(&mut app);
     assert!(app.dialog().is_some());
     let rendered = render_text(&mut app, 100, 30);
     assert!(rendered.contains("already in library"));
 
     app.resolve_dialog(DialogResult::Confirmed(true));
+    settle(&mut app);
     assert!(paths.fonts_dir().join("A-1.ttf").exists());
 }
 
@@ -139,6 +146,31 @@ fn a_short_screen_keeps_the_font_rows() {
     assert!(
         text.contains("slot"),
         "the slot line folds into the list title:\n{text}"
+    );
+}
+
+#[test]
+fn restore_failure_is_reported_and_stays_on_fonts() {
+    let (mut app, paths) = fonts_app();
+    app.handle_key(key(KeyCode::Char('p')));
+    settle(&mut app);
+    std::fs::set_permissions(paths.root(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    app.handle_key(key(KeyCode::Esc));
+    settle(&mut app);
+    let rendered = render_text(&mut app, 100, 30);
+    std::fs::set_permissions(paths.root(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(app.current(), Screen::FontsTab(_)));
+    assert!(
+        rendered.contains("Font restore failed"),
+        "restore error was not surfaced:\n{rendered}"
+    );
+
+    app.handle_key(key(KeyCode::Esc));
+    settle(&mut app);
+    assert_eq!(
+        std::fs::read(paths.font_slot_path(FontSlot::Regular)).unwrap(),
+        b"orig-regular"
     );
 }
 
