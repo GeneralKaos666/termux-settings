@@ -56,6 +56,17 @@ fn reload_failure_shows_hint() {
 }
 
 #[test]
+fn reload_failure_keeps_previous_status_and_adds_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(Paths::new(dir.path()));
+    app.set_status("Saved theme.");
+    app.update(Msg::Reloaded(false));
+    let rendered = render_text(&mut app, 100, 30);
+    assert!(rendered.contains("Saved theme."));
+    assert!(rendered.contains("termux-reload-settings"));
+}
+
+#[test]
 fn q_is_typed_in_the_font_filter_instead_of_quitting() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(Paths::new(dir.path()));

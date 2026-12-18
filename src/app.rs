@@ -281,9 +281,7 @@ impl App {
             Msg::Tick(now) => self.tick(now),
             Msg::Key(key) => self.handle_key(key),
             Msg::Resize(width, height) => self.set_area(Rect::new(0, 0, width, height)),
-            Msg::Reloaded(false) => {
-                self.set_status("Run termux-reload-settings to refresh.");
-            }
+            Msg::Reloaded(false) => self.reload_failed(),
             Msg::Reloaded(true) => {}
             Msg::PromptCaptured(lines) => {
                 self.deliver_to_current(JobResult::PromptCaptured(lines));
@@ -348,11 +346,19 @@ impl App {
         self.maybe_finish_deferred_quit();
     }
 
+    fn reload_failed(&mut self) {
+        let combined = self.status.as_ref().and_then(|(message, _)| {
+            (!message.contains("termux-reload-settings"))
+                .then(|| format!("{message} Run termux-reload-settings to refresh."))
+        });
+        let message =
+            combined.unwrap_or_else(|| "Run termux-reload-settings to refresh.".to_owned());
+        self.set_status(&message);
+    }
+
     fn apply_app_job_result(&mut self, result: JobResult) {
         match result {
-            JobResult::Reloaded(false) => {
-                self.set_status("Run termux-reload-settings to refresh.");
-            }
+            JobResult::Reloaded(false) => self.reload_failed(),
             JobResult::Reloaded(true) => {}
             JobResult::FontRestored(Ok(_)) => {
                 self.quit_preparing = false;
